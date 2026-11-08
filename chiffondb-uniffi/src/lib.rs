@@ -7,6 +7,9 @@
 //! Scope is deliberately minimal for now: open a database and read nodes. The
 //! remaining API is added as the Kotlin client needs it.
 
+use std::fs::OpenOptions;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use chiffondb_core::api;
@@ -70,6 +73,8 @@ impl From<RecordId> for api::RecordId {
 #[derive(uniffi::Object)]
 pub struct Connection {
     inner: Mutex<api::Connection>,
+    /// Database file path; `None` for in-memory connections.
+    path: Option<PathBuf>,
 }
 
 impl Connection {
@@ -95,18 +100,20 @@ impl Connection {
     /// Opens an existing database file.
     #[uniffi::constructor]
     pub fn open(path: String) -> Result<Connection> {
-        let inner = api::Connection::open(path)?;
+        let inner = api::Connection::open(path.clone())?;
         Ok(Connection {
             inner: Mutex::new(inner),
+            path: Some(PathBuf::from(path)),
         })
     }
 
     /// Creates a new database file and opens it.
     #[uniffi::constructor]
     pub fn create(path: String) -> Result<Connection> {
-        let inner = api::Connection::create(path)?;
+        let inner = api::Connection::create(path.clone())?;
         Ok(Connection {
             inner: Mutex::new(inner),
+            path: Some(PathBuf::from(path)),
         })
     }
 
@@ -116,6 +123,7 @@ impl Connection {
         let inner = api::Connection::open_in_memory()?;
         Ok(Connection {
             inner: Mutex::new(inner),
+            path: None,
         })
     }
 
@@ -315,6 +323,43 @@ impl Connection {
     pub fn rollback_transaction(&self) -> Result<()> {
         self.with(|c| c.rollback_transaction())
     }
+
+    /// Writes a consistent, self-contained copy of the database to `path` while
+    /// the connection stays open.
+    ///
+    /// The copy opens on its own, without a `-wal` or `-lock` file. `path` must
+    /// not exist yet (the caller supplies a fresh temporary path and renames it
+    /// itself). Fails during an active transaction and for in-memory databases.
+    /// Other calls on this connection wait until the copy is done.
+    pub fn snapshot_to(&self, path: String) -> Result<()> {
+        let src = self
+            .path
+            .as_deref()
+            .ok_or_else(|| "cannot snapshot an in-memory database".to_string())?;
+        self.with(|c| {
+            // The api layer does not expose `flush`, but `commit_transaction`
+            // flushes. `begin_transaction` doubles as the "no transaction is
+            // active" check: flushing mid-transaction would checkpoint
+            // uncommitted pages into the main file and break rollback.
+            c.begin_transaction()
+                .map_err(|e| format!("cannot snapshot during a transaction: {e}"))?;
+            c.commit_transaction()?;
+            copy_synced(src, Path::new(&path)).map_err(|e| format!("snapshot failed: {e}"))
+        })
+    }
+}
+
+/// Copies `src` to a new file at `dst` and fsyncs it. Removes `dst` again on failure.
+fn copy_synced(src: &Path, dst: &Path) -> io::Result<()> {
+    let mut input = OpenOptions::new().read(true).open(src)?;
+    // `create_new` refuses to overwrite an existing file.
+    let mut output = OpenOptions::new().write(true).create_new(true).open(dst)?;
+    let copied = io::copy(&mut input, &mut output).and_then(|_| output.sync_all());
+    if copied.is_err() {
+        drop(output);
+        let _ = std::fs::remove_file(dst);
+    }
+    copied
 }
 
 /// Returns the ChiffonDB version this binding was built against.
@@ -324,4 +369,136 @@ impl Connection {
 #[uniffi::export]
 pub fn version() -> String {
     env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    const SCHEMA: &str = "node Person {\n  name: String\n}\n\nedge Knows {\n  from: Person\n  to: Person\n  props: {}\n}\n";
+
+    fn rid_of(c: &Connection, name: &str) -> RecordId {
+        c.insert_node("Person".into(), format!(r#"{{"name":"{name}"}}"#))
+            .unwrap()
+    }
+
+    fn new_db(dir: &Path) -> Connection {
+        let c = Connection::create(dir.join("src.chiffon").to_string_lossy().into()).unwrap();
+        c.apply_schema(SCHEMA.into()).unwrap();
+        c
+    }
+
+    fn names(c: &Connection) -> Vec<String> {
+        let v: serde_json::Value = serde_json::from_str(&c.list_nodes(None).unwrap()).unwrap();
+        let mut out: Vec<String> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn snapshot_opens_standalone_with_all_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = new_db(dir.path());
+        let a = rid_of(&c, "a");
+        let b = rid_of(&c, "b");
+        c.insert_edge("Knows".into(), a, b, "{}".into()).unwrap();
+
+        let dst = dir.path().join("snap.chiffon");
+        c.snapshot_to(dst.to_string_lossy().into()).unwrap();
+        assert!(!dir.path().join("snap.chiffon-wal").exists());
+        assert!(!dir.path().join("snap.chiffon-lock").exists());
+
+        let s = Connection::open(dst.to_string_lossy().into()).unwrap();
+        assert_eq!(s.count_nodes(None).unwrap(), 2);
+        assert_eq!(names(&s), names(&c));
+        let edges: serde_json::Value = serde_json::from_str(&s.list_edges(None).unwrap()).unwrap();
+        assert_eq!(edges.as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn source_keeps_working_and_snapshot_is_unaffected() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = new_db(dir.path());
+        rid_of(&c, "a");
+        let dst = dir.path().join("snap.chiffon");
+        c.snapshot_to(dst.to_string_lossy().into()).unwrap();
+
+        rid_of(&c, "b");
+        assert_eq!(c.count_nodes(None).unwrap(), 2);
+        let s = Connection::open(dst.to_string_lossy().into()).unwrap();
+        assert_eq!(s.count_nodes(None).unwrap(), 1);
+        drop(s);
+
+        // A second snapshot sees the newer state.
+        let dst2 = dir.path().join("snap2.chiffon");
+        c.snapshot_to(dst2.to_string_lossy().into()).unwrap();
+        let s2 = Connection::open(dst2.to_string_lossy().into()).unwrap();
+        assert_eq!(s2.count_nodes(None).unwrap(), 2);
+    }
+
+    #[test]
+    fn snapshot_to_existing_path_fails_and_keeps_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = new_db(dir.path());
+        let dst = dir.path().join("exists");
+        std::fs::write(&dst, b"keep").unwrap();
+        assert!(c.snapshot_to(dst.to_string_lossy().into()).is_err());
+        assert_eq!(std::fs::read(&dst).unwrap(), b"keep");
+        rid_of(&c, "still works");
+    }
+
+    #[test]
+    fn snapshot_during_transaction_fails_and_transaction_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = new_db(dir.path());
+        rid_of(&c, "a");
+        c.begin_transaction().unwrap();
+        rid_of(&c, "uncommitted");
+        let dst = dir.path().join("snap.chiffon");
+        assert!(c.snapshot_to(dst.to_string_lossy().into()).is_err());
+        assert!(!dst.exists());
+        c.rollback_transaction().unwrap();
+        assert_eq!(c.count_nodes(None).unwrap(), 1);
+        c.snapshot_to(dst.to_string_lossy().into()).unwrap();
+    }
+
+    #[test]
+    fn snapshot_of_in_memory_database_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Connection::open_in_memory().unwrap();
+        let dst = dir.path().join("snap.chiffon");
+        assert!(c.snapshot_to(dst.to_string_lossy().into()).is_err());
+        assert!(!dst.exists());
+    }
+
+    #[test]
+    fn concurrent_writes_are_serialized_with_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Arc::new(new_db(dir.path()));
+        let writer = {
+            let c = Arc::clone(&c);
+            std::thread::spawn(move || {
+                for i in 0..200 {
+                    c.insert_node("Person".into(), format!(r#"{{"name":"n{i}"}}"#))
+                        .unwrap();
+                }
+            })
+        };
+        for i in 0..5 {
+            let dst = dir.path().join(format!("snap{i}.chiffon"));
+            c.snapshot_to(dst.to_string_lossy().into()).unwrap();
+            let s = Connection::open(dst.to_string_lossy().into()).unwrap();
+            // Each snapshot is a prefix of the writes: readable and consistent.
+            assert!(s.count_nodes(None).unwrap() <= 200);
+            assert_eq!(s.count_nodes(None).unwrap() as usize, names(&s).len());
+        }
+        writer.join().unwrap();
+        assert_eq!(c.count_nodes(None).unwrap(), 200);
+    }
 }

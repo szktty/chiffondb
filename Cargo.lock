@@ -350,6 +350,8 @@ name = "chiffondb-uniffi"
 version = "0.2.0"
 dependencies = [
  "chiffondb-core",
+ "serde_json",
+ "tempfile",
  "thiserror",
  "uniffi",
 ]
