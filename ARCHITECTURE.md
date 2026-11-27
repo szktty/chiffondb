@@ -26,6 +26,7 @@ segment layout, which capped a database at ~2000 nodes; see the version history 
 | Label index | `type_id → {node RecordId}` (tier 1) | Per-type page chain | `label_index_root` |
 | Property index | `(type, property) value → {node RecordId}` (tier 2/3) | Hash-bucket page chains | `property_index_root` |
 | Schema | Schema DSL + type-id assignments | Page chain | `schema_root` |
+| Record-id table | stable record id → current `RecordId` + system times | Fixed 32-byte entries | record-id directory |
 
 Embedding vectors (a "vector" kind) are reserved for future work; there is no vector write path yet.
 
@@ -33,17 +34,18 @@ Embedding vectors (a "vector" kind) are reserved for future work; there is no ve
 
 ## Header page (Page 0)
 
-The on-disk `version` is `8`. `FileHeader::deserialize` rejects any other version rather than
-misreading an older layout (there is no backward compatibility — see the version history).
+The on-disk `version` is `11`. `FileHeader::deserialize` rejects any other version rather than
+misreading an older layout, except that a v10 file is reported as `NeedsUpgrade` and can be
+converted in place with `Database::upgrade_file` (see the version history).
 
 | Offset | Field | Size | Contents |
 |--------|-------|------|----------|
 | 0 | magic | 8 | `CHIFFON\0` |
-| 8 | version | 4 | Format version (u32), currently 10 |
+| 8 | version | 4 | Format version (u32), currently 11 |
 | 12 | page_size | 4 | Page size (fixed at 4096) |
 | 16 | label_index_root | 4 | Root page of the tier-1 label index (`0xFFFFFFFF` = none) |
 | 20 | property_index_root | 4 | Root page of the tier-2/3 property index (`0xFFFFFFFF` = none) |
-| 24 | *(reserved)* | 8 | Zero-filled |
+| 24 | next_record_id | 8 | Next stable record id to assign (u64; ids start at 1) |
 | 32 | schema_root | 4 | First page of the schema page chain (0 = none) |
 | 36 | schema_version | 4 | Bumped on each schema change |
 | 40 | node_page_count | 4 | Logical node pages in use (= node directory's mapped length) |
@@ -56,7 +58,9 @@ misreading an older layout (there is no backward compatibility — see the versi
 | 68 | edge_first_free_page | 4 | Free-slot search hint for edge pages |
 | 72 | property_first_free_page | 4 | Free-slot search hint for property pages |
 | 76 | property_free_list_head | 4 | Head of the property free-page list (`0xFFFFFFFF` = empty) |
-| 80.. | *(reserved)* | remainder | Zero-filled |
+| 80 | record_id_dir_root | 4 | Root of the record-id table directory (`0xFFFFFFFF` = none) |
+| 84 | record_id_dir_len | 4 | Mapped length of the record-id table directory |
+| 88.. | *(reserved)* | remainder | Zero-filled |
 
 The header is the single in-memory source of truth for all directory/index roots and page counts.
 It is updated **through the WAL** like any other page, and reverts in full on rollback (so the
@@ -74,6 +78,7 @@ whole header is treated as transaction state and moves in lockstep with the data
 | 8 | Tier-2 index hash changed from `DefaultHasher` (not stable across Rust releases) to a fixed FNV-1a, invalidating persisted index entries. |
 | 9 | Added per-kind free-slot search hints (offsets 64..76), making insertion amortized O(1). |
 | 10 | Property space reclaim (A-2): property free-page list head at offset 76; slotted-page header grows a `live_count` field and gains slot tombstones — old v9 property pages are rejected. |
+| 11 | Stable record ids: `next_record_id` (24..32), record-id table directory (80..88), and `record_id` in the reserved bytes of node/edge records. Only v10-zeroed bytes are used, so `Database::upgrade_file` converts a v10 file in place (ids assigned, times unknown); `open` reports `NeedsUpgrade` for v10. |
 
 ---
 
@@ -119,7 +124,8 @@ Source: `chiffondb-core/src/storage/record.rs`
 [22..29] property_ref    Reference to a property page (Option<RecordId>, 7 bytes)
 [29..36] label_ref       Reference to the additional-label list (Option<RecordId>, 7 bytes)
 [36]     flags           Bit flags (deleted, etc.) (u8)
-[37..64] reserved        Reserved for future use
+[37..45] record_id       Stable record id (u64, v11)
+[45..64] reserved        Reserved for future use
 ```
 
 ### EdgeRecord (64 bytes)
@@ -136,8 +142,29 @@ Source: `chiffondb-core/src/storage/record.rs`
 [34..41] property_ref  Reference to a property page (Option<RecordId>, 7 bytes)
 [41]     flags         Bit flags (u8)
 [42..49] label_ref     Reference to the additional-label list (Option<RecordId>, 7 bytes)
-[49..64] reserved      Reserved for future use
+[49..57] record_id     Stable record id (u64, v11)
+[57..64] reserved      Reserved for future use
 ```
+
+### Stable record ids and system times
+
+A `RecordId` names a *location*, and a deleted record's slot is reused by the next insert, so it
+cannot name a record over time. Every node and edge also carries a **stable record id** (`u64`,
+one id space for nodes and edges), assigned from the header's `next_record_id` and never given to
+another record. `Database::insert_with_record_id` lets a deleted record be recreated under its old
+id (an undo); the id must have been assigned, name the same kind of record, and be deleted.
+
+The **record-id table** is an array indexed by id (ids are dense), paged through its own page
+directory. Each 32-byte entry holds the current `RecordId` (or "deleted"), the kind, the record's
+`created_at` / `updated_at` (UTC ms; 0 = unknown), and a link reserved for the change history.
+Entries of deleted records stay, so their ids and times remain known. Times are system values the
+caller cannot write: creation sets both, and property or label changes advance `updated_at`
+(adding an edge does not touch its end nodes; schema operations such as a field rename or type
+change do not touch records). The clock is replaceable (`Database::set_clock`) for tests.
+`vacuum` / `vacuum_file` keep ids, times and deleted entries. The table grows with every record
+ever created (by design); its pages are not reclaimed. Ids assigned inside a rolled-back
+transaction are assigned again (the header reverts as a whole). Source:
+`chiffondb-core/src/storage/record_ids.rs`.
 
 ### Adjacency lists (topology traversal)
 
