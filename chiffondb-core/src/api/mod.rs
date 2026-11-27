@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::db::{Database, DatabaseGraphView, DbSnapshot, FieldTypeChange, OnConversionFailure};
+use crate::db::{Database, DatabaseGraphView, FieldTypeChange, OnConversionFailure};
 use crate::pathfinding::{PathDirection, PathOptions};
 use crate::traversal::executor::execute;
 
@@ -28,8 +28,6 @@ pub struct DynamicInsertResult {
 
 pub struct Connection {
     inner: Option<Database>,
-    /// Snapshot held for the current pending transaction. None when idle.
-    pending_snapshot: Option<DbSnapshot>,
 }
 
 impl Connection {
@@ -42,10 +40,7 @@ impl Connection {
     /// Opens an existing database.
     pub fn open(path: String) -> Result<Connection, String> {
         Database::open(std::path::Path::new(&path))
-            .map(|db| Connection {
-                inner: Some(db),
-                pending_snapshot: None,
-            })
+            .map(|db| Connection { inner: Some(db) })
             .map_err(|e| e.to_string())
     }
 
@@ -56,20 +51,14 @@ impl Connection {
     ) -> Result<Connection, String> {
         let opts = crate::storage::file::OpenOptions { max_memory_bytes };
         Database::open_with_options(std::path::Path::new(&path), &opts)
-            .map(|db| Connection {
-                inner: Some(db),
-                pending_snapshot: None,
-            })
+            .map(|db| Connection { inner: Some(db) })
             .map_err(|e| e.to_string())
     }
 
     /// Creates a new database and opens it.
     pub fn create(path: String) -> Result<Connection, String> {
         Database::create(std::path::Path::new(&path))
-            .map(|db| Connection {
-                inner: Some(db),
-                pending_snapshot: None,
-            })
+            .map(|db| Connection { inner: Some(db) })
             .map_err(|e| e.to_string())
     }
 
@@ -80,20 +69,14 @@ impl Connection {
     ) -> Result<Connection, String> {
         let opts = crate::storage::file::OpenOptions { max_memory_bytes };
         Database::create_with_options(std::path::Path::new(&path), &opts)
-            .map(|db| Connection {
-                inner: Some(db),
-                pending_snapshot: None,
-            })
+            .map(|db| Connection { inner: Some(db) })
             .map_err(|e| e.to_string())
     }
 
     /// Opens an in-memory database (no file created).
     pub fn open_in_memory() -> Result<Connection, String> {
         Database::open_in_memory()
-            .map(|db| Connection {
-                inner: Some(db),
-                pending_snapshot: None,
-            })
+            .map(|db| Connection { inner: Some(db) })
             .map_err(|e| e.to_string())
     }
 
@@ -339,7 +322,9 @@ impl Connection {
 
     /// Executes a Cypher query and returns the result as JSON.
     pub fn execute_cypher(&mut self, query: String) -> Result<String, String> {
-        crate::cypher::execute_cypher_query(&mut *self.db_mut()?, &query)
+        // One query is one unit of work: a crash replays all of its writes or none.
+        self.db_mut()?
+            .op(|db| crate::cypher::execute_cypher_query(db, &query))
             .map_err(|e| e.to_string())
             .and_then(|r| r.to_json_string().map_err(|e| e.to_string()))
     }
@@ -701,31 +686,29 @@ impl Connection {
 
     /// Begins a transaction. Returns an error if one is already in progress.
     pub fn begin_transaction(&mut self) -> Result<(), String> {
-        if self.pending_snapshot.is_some() {
+        let db = self.db_mut()?;
+        if db.in_transaction() {
             return Err("transaction already in progress".to_string());
         }
-        let snap = self.db_mut()?.take_snapshot();
-        self.pending_snapshot = Some(snap);
-        Ok(())
+        db.begin_transaction().map_err(|e| e.to_string())
     }
 
     /// Commits the current transaction, flushing all writes to disk.
     pub fn commit_transaction(&mut self) -> Result<(), String> {
-        if self.pending_snapshot.take().is_none() {
+        let db = self.db_mut()?;
+        if !db.in_transaction() {
             return Err("no transaction in progress".to_string());
         }
-        self.db_mut()?.flush().map_err(|e| e.to_string())
+        db.commit_transaction().map_err(|e| e.to_string())
     }
 
     /// Rolls back the current transaction, restoring the pre-begin snapshot.
     pub fn rollback_transaction(&mut self) -> Result<(), String> {
-        match self.pending_snapshot.take() {
-            None => Err("no transaction in progress".to_string()),
-            Some(snap) => {
-                self.db_mut()?.restore_snapshot(snap);
-                Ok(())
-            }
+        let db = self.db_mut()?;
+        if !db.in_transaction() {
+            return Err("no transaction in progress".to_string());
         }
+        db.rollback_transaction().map_err(|e| e.to_string())
     }
 
     // ---- Transaction (RAII wrapper — type-safe API) ----
@@ -772,7 +755,7 @@ fn field_type_change_to_json(outcome: &FieldTypeChange) -> Result<String, String
 ///
 /// This is a thin RAII wrapper over `Connection::begin_transaction` /
 /// `commit_transaction` / `rollback_transaction`. The snapshot is held inside
-/// `Connection::pending_snapshot` — not here — so both APIs share a single state.
+/// the `Database` — not here — so both APIs share a single state.
 pub struct Transaction<'a> {
     conn: &'a mut Connection,
 }
@@ -887,7 +870,7 @@ impl<'a> Transaction<'a> {
 
 impl<'a> Drop for Transaction<'a> {
     fn drop(&mut self) {
-        // If already committed, pending_snapshot is None and rollback_transaction
+        // If already committed, no transaction is open and rollback_transaction
         // returns an error which we intentionally ignore here.
         let _ = self.conn.rollback_transaction();
     }
@@ -1602,7 +1585,7 @@ edge KNOWS {
         assert!(conn.rollback_transaction().is_err());
     }
 
-    // 5. rollback after commit is an error (pending_snapshot is already None)
+    // 5. rollback after commit is an error (the transaction is already closed)
     #[test]
     fn flat_rollback_after_commit_is_error() {
         let mut conn = make_connection();
@@ -1613,7 +1596,7 @@ edge KNOWS {
 
     // 6. Plan-C specific: RAII begin() delegates to the flat state machine.
     //    Verifies commit, explicit rollback, and drop-based auto-rollback all
-    //    go through the shared pending_snapshot in Connection.
+    //    go through the shared transaction state in Database.
     #[test]
     fn raii_and_flat_share_same_state_commit() {
         let mut conn = make_connection();

@@ -15,6 +15,8 @@ pub fn run_apply(db: &Path, schema_path: &Path) -> Result<()> {
         DatabaseFile::open(db).with_context(|| format!("failed to open DB: {}", db.display()))?;
 
     store::save_schema(&mut db, &ast).with_context(|| "failed to save schema")?;
+    // Uncommitted WAL entries are discarded on the next open, so the write must be flushed.
+    db.flush().with_context(|| "failed to flush DB")?;
 
     println!("Schema applied.");
     Ok(())

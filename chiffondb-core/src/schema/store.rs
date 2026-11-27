@@ -481,6 +481,7 @@ mod tests {
         let (mut db, path) = make_db();
 
         save_schema(&mut db, &ast).unwrap();
+        db.commit_wal().unwrap();
         drop(db);
 
         let mut db2 = DatabaseFile::open(&path).unwrap();
@@ -526,6 +527,7 @@ mod tests {
         let (mut db, path) = make_db();
         let ast = parse("node User { id: String }").unwrap();
         save_schema(&mut db, &ast).unwrap();
+        db.commit_wal().unwrap();
         drop(db);
 
         let db2 = DatabaseFile::open(&path).unwrap();

@@ -124,6 +124,10 @@ pub struct Database {
     pub(crate) file: DatabaseFile,
     pub(crate) topo: TopologyStore,
     declared_fields: Option<DeclaredFieldsCache>,
+    /// Pre-begin state of the explicit transaction, if one is open.
+    tx: Option<DbSnapshot>,
+    /// Nesting depth of public write calls (see `op`).
+    op_depth: u32,
 }
 
 impl Database {
@@ -142,6 +146,8 @@ impl Database {
             file,
             topo: TopologyStore::new(),
             declared_fields: None,
+            tx: None,
+            op_depth: 0,
         })
     }
 
@@ -152,6 +158,8 @@ impl Database {
             file,
             topo: TopologyStore::new(),
             declared_fields: None,
+            tx: None,
+            op_depth: 0,
         })
     }
 
@@ -169,6 +177,8 @@ impl Database {
             file,
             topo: TopologyStore::new(),
             declared_fields: None,
+            tx: None,
+            op_depth: 0,
         })
     }
 
@@ -184,11 +194,81 @@ impl Database {
     /// mutation (via the bounded page cache / WAL), so `flush` only needs to checkpoint;
     /// there is no separate in-memory topology to lay back into the segment. Segment
     /// capacity is enforced at allocation time (see `TopologyStore::alloc_*`).
+    ///
+    /// Fails while a transaction is open: a checkpoint would make its writes permanent
+    /// before the commit.
     pub fn flush(&mut self) -> Result<(), GraphError> {
+        if self.tx.is_some() {
+            return Err(GraphError::Transaction(
+                "cannot flush while a transaction is open".to_string(),
+            ));
+        }
         // Logical page counts are persisted to the header (through the WAL) at the moment
         // a new logical page is allocated, so they are already durable here; flush only
         // needs to checkpoint.
         self.file.flush()
+    }
+
+    // ---- Transactions ----
+
+    /// Starts an explicit transaction. Until `commit_transaction`, writes are neither
+    /// durable nor visible to crash recovery; `rollback_transaction` discards them.
+    pub fn begin_transaction(&mut self) -> Result<(), GraphError> {
+        if self.tx.is_some() {
+            return Err(GraphError::Transaction(
+                "a transaction is already open".to_string(),
+            ));
+        }
+        self.tx = Some(self.take_snapshot());
+        Ok(())
+    }
+
+    /// Commits the open transaction and flushes all writes to disk.
+    pub fn commit_transaction(&mut self) -> Result<(), GraphError> {
+        if self.tx.take().is_none() {
+            return Err(GraphError::Transaction(
+                "no transaction is open".to_string(),
+            ));
+        }
+        self.file.flush()
+    }
+
+    /// Discards every write of the open transaction.
+    pub fn rollback_transaction(&mut self) -> Result<(), GraphError> {
+        match self.tx.take() {
+            Some(snap) => {
+                self.restore_snapshot(snap);
+                Ok(())
+            }
+            None => Err(GraphError::Transaction(
+                "no transaction is open".to_string(),
+            )),
+        }
+    }
+
+    /// Returns true while an explicit transaction is open.
+    pub fn in_transaction(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Runs `f` as one unit of work. Outside an explicit transaction, the outermost call
+    /// commits its writes to the WAL when it returns, so crash recovery either replays all
+    /// of them or none. Public write methods go through this; nesting (a write method that
+    /// calls another) commits once, at the outermost level.
+    ///
+    /// Errors do not undo the writes `f` made before failing; they are committed with the
+    /// rest, as before commit boundaries existed.
+    pub fn op<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, GraphError>,
+    ) -> Result<T, GraphError> {
+        self.op_depth += 1;
+        let result = f(self);
+        self.op_depth -= 1;
+        if self.op_depth == 0 && self.tx.is_none() {
+            self.file.commit_wal()?;
+        }
+        result
     }
 
     // ---- Internal raw helpers (use RecordId directly for intra-module code) ----
@@ -220,6 +300,14 @@ impl Database {
 
     /// Inserts a node and returns its NodeRid.
     pub fn insert_node(
+        &mut self,
+        type_id: u16,
+        properties: HashMap<String, Value>,
+    ) -> Result<NodeRid, GraphError> {
+        self.op(|db| db.insert_node_inner(type_id, properties))
+    }
+
+    fn insert_node_inner(
         &mut self,
         type_id: u16,
         properties: HashMap<String, Value>,
@@ -268,6 +356,14 @@ impl Database {
 
     /// Updates node properties (overwrites existing values).
     pub fn update_node_properties(
+        &mut self,
+        rid: NodeRid,
+        properties: HashMap<String, Value>,
+    ) -> Result<(), GraphError> {
+        self.op(|db| db.update_node_properties_inner(rid, properties))
+    }
+
+    fn update_node_properties_inner(
         &mut self,
         rid: NodeRid,
         properties: HashMap<String, Value>,
@@ -340,6 +436,10 @@ impl Database {
 
     /// Deletes a node and cascade-deletes all associated edges.
     pub fn delete_node(&mut self, rid: NodeRid) -> Result<(), GraphError> {
+        self.op(|db| db.delete_node_inner(rid))
+    }
+
+    fn delete_node_inner(&mut self, rid: NodeRid) -> Result<(), GraphError> {
         let rid = rid.0;
         if !self.node_exists_raw(rid) {
             return Err(GraphError::NodeNotFound(format!("{:?}", rid)));
@@ -417,6 +517,16 @@ impl Database {
         to: NodeRid,
         properties: HashMap<String, Value>,
     ) -> Result<EdgeRid, GraphError> {
+        self.op(|db| db.insert_edge_inner(type_id, from, to, properties))
+    }
+
+    fn insert_edge_inner(
+        &mut self,
+        type_id: u16,
+        from: NodeRid,
+        to: NodeRid,
+        properties: HashMap<String, Value>,
+    ) -> Result<EdgeRid, GraphError> {
         let from = from.0;
         let to = to.0;
         // Validate endpoints before writing: an unchecked freed/invalid NodeRid would later have
@@ -465,6 +575,14 @@ impl Database {
 
     /// Updates edge properties (overwrites existing values).
     pub fn update_edge_properties(
+        &mut self,
+        rid: EdgeRid,
+        properties: HashMap<String, Value>,
+    ) -> Result<(), GraphError> {
+        self.op(|db| db.update_edge_properties_inner(rid, properties))
+    }
+
+    fn update_edge_properties_inner(
         &mut self,
         rid: EdgeRid,
         properties: HashMap<String, Value>,
@@ -520,6 +638,10 @@ impl Database {
 
     /// Deletes an edge.
     pub fn delete_edge(&mut self, rid: EdgeRid) -> Result<(), GraphError> {
+        self.op(|db| db.delete_edge_inner(rid))
+    }
+
+    fn delete_edge_inner(&mut self, rid: EdgeRid) -> Result<(), GraphError> {
         let rid = rid.0;
         if !self.edge_exists_raw(rid) {
             return Err(GraphError::EdgeNotFound(format!("{:?}", rid)));
@@ -598,6 +720,10 @@ impl Database {
     /// removes the data of a deleted field, and keeps a stale value from resurfacing under a
     /// field that is later re-added with the same name. On error the database is left unchanged.
     pub fn apply_schema(&mut self, schema_text: &str) -> Result<(), GraphError> {
+        self.op(|db| db.apply_schema_inner(schema_text))
+    }
+
+    fn apply_schema_inner(&mut self, schema_text: &str) -> Result<(), GraphError> {
         let ast = crate::schema::parser::parse(schema_text)?;
         crate::schema::validator::validate(&ast)?;
 
@@ -834,12 +960,30 @@ impl Database {
         old_name: &str,
         new_name: &str,
     ) -> Result<(), GraphError> {
+        self.op(|db| db.rename_node_field_inner(type_name, old_name, new_name))
+    }
+
+    fn rename_node_field_inner(
+        &mut self,
+        type_name: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), GraphError> {
         self.rename_field(RecordKind::Node, type_name, old_name, new_name)
     }
 
     /// Renames a prop of an edge type and moves the stored values of that type's edges to the
     /// new name. On error the database is left unchanged.
     pub fn rename_edge_field(
+        &mut self,
+        type_name: &str,
+        old_name: &str,
+        new_name: &str,
+    ) -> Result<(), GraphError> {
+        self.op(|db| db.rename_edge_field_inner(type_name, old_name, new_name))
+    }
+
+    fn rename_edge_field_inner(
         &mut self,
         type_name: &str,
         old_name: &str,
@@ -862,6 +1006,16 @@ impl Database {
         new_type: &str,
         on_failure: OnConversionFailure,
     ) -> Result<FieldTypeChange, GraphError> {
+        self.op(|db| db.change_node_field_type_inner(type_name, field_name, new_type, on_failure))
+    }
+
+    fn change_node_field_type_inner(
+        &mut self,
+        type_name: &str,
+        field_name: &str,
+        new_type: &str,
+        on_failure: OnConversionFailure,
+    ) -> Result<FieldTypeChange, GraphError> {
         self.change_field_type(
             RecordKind::Node,
             type_name,
@@ -873,6 +1027,16 @@ impl Database {
 
     /// Edge counterpart of `change_node_field_type`.
     pub fn change_edge_field_type(
+        &mut self,
+        type_name: &str,
+        field_name: &str,
+        new_type: &str,
+        on_failure: OnConversionFailure,
+    ) -> Result<FieldTypeChange, GraphError> {
+        self.op(|db| db.change_edge_field_type_inner(type_name, field_name, new_type, on_failure))
+    }
+
+    fn change_edge_field_type_inner(
         &mut self,
         type_name: &str,
         field_name: &str,
@@ -1358,6 +1522,14 @@ impl Database {
         type_name: &str,
         properties: HashMap<String, Value>,
     ) -> Result<NodeRid, GraphError> {
+        self.op(|db| db.insert_node_by_name_inner(type_name, properties))
+    }
+
+    fn insert_node_by_name_inner(
+        &mut self,
+        type_name: &str,
+        properties: HashMap<String, Value>,
+    ) -> Result<NodeRid, GraphError> {
         let ast = load_schema(&mut self.file)?;
         let node_def = ast
             .definitions
@@ -1388,6 +1560,19 @@ impl Database {
 
     /// Inserts an edge with multiple labels.
     pub fn insert_edge_with_labels(
+        &mut self,
+        primary_type: u16,
+        from: NodeRid,
+        to: NodeRid,
+        additional_labels: Vec<u16>,
+        properties: HashMap<String, Value>,
+    ) -> Result<EdgeRid, GraphError> {
+        self.op(|db| {
+            db.insert_edge_with_labels_inner(primary_type, from, to, additional_labels, properties)
+        })
+    }
+
+    fn insert_edge_with_labels_inner(
         &mut self,
         primary_type: u16,
         from: NodeRid,
@@ -1436,6 +1621,10 @@ impl Database {
 
     /// Adds an additional label to an edge (by type_id).
     pub fn add_edge_label(&mut self, rid: EdgeRid, type_id: u16) -> Result<(), GraphError> {
+        self.op(|db| db.add_edge_label_inner(rid, type_id))
+    }
+
+    fn add_edge_label_inner(&mut self, rid: EdgeRid, type_id: u16) -> Result<(), GraphError> {
         let mut labels = self.get_edge_additional_labels(rid)?;
         if !labels.contains(&type_id) {
             labels.push(type_id);
@@ -1446,6 +1635,10 @@ impl Database {
 
     /// Removes an additional label from an edge (by type_id).
     pub fn remove_edge_label(&mut self, rid: EdgeRid, type_id: u16) -> Result<(), GraphError> {
+        self.op(|db| db.remove_edge_label_inner(rid, type_id))
+    }
+
+    fn remove_edge_label_inner(&mut self, rid: EdgeRid, type_id: u16) -> Result<(), GraphError> {
         let labels: Vec<u16> = self
             .get_edge_additional_labels(rid)?
             .into_iter()
@@ -1456,6 +1649,14 @@ impl Database {
 
     /// Adds a label to an edge by type name.
     pub fn add_edge_label_by_name(
+        &mut self,
+        rid: EdgeRid,
+        type_name: &str,
+    ) -> Result<(), GraphError> {
+        self.op(|db| db.add_edge_label_by_name_inner(rid, type_name))
+    }
+
+    fn add_edge_label_by_name_inner(
         &mut self,
         rid: EdgeRid,
         type_name: &str,
@@ -1475,6 +1676,14 @@ impl Database {
         rid: EdgeRid,
         type_name: &str,
     ) -> Result<LabelAssignment, GraphError> {
+        self.op(|db| db.add_edge_label_dynamic_inner(rid, type_name))
+    }
+
+    fn add_edge_label_dynamic_inner(
+        &mut self,
+        rid: EdgeRid,
+        type_name: &str,
+    ) -> Result<LabelAssignment, GraphError> {
         let a = if let Some(id) = self.load_schema_registry()?.edge_type_id(type_name) {
             LabelAssignment { id, created: false }
         } else {
@@ -1488,6 +1697,14 @@ impl Database {
 
     /// Removes a label from an edge by type name.
     pub fn remove_edge_label_by_name(
+        &mut self,
+        rid: EdgeRid,
+        type_name: &str,
+    ) -> Result<(), GraphError> {
+        self.op(|db| db.remove_edge_label_by_name_inner(rid, type_name))
+    }
+
+    fn remove_edge_label_by_name_inner(
         &mut self,
         rid: EdgeRid,
         type_name: &str,
@@ -1536,6 +1753,16 @@ impl Database {
 
     /// Inserts an edge by type name. Returns an error if no schema has been applied.
     pub fn insert_edge_by_name(
+        &mut self,
+        type_name: &str,
+        from: NodeRid,
+        to: NodeRid,
+        properties: HashMap<String, Value>,
+    ) -> Result<EdgeRid, GraphError> {
+        self.op(|db| db.insert_edge_by_name_inner(type_name, from, to, properties))
+    }
+
+    fn insert_edge_by_name_inner(
         &mut self,
         type_name: &str,
         from: NodeRid,
@@ -1626,6 +1853,15 @@ impl Database {
         additional_labels: Vec<u16>,
         properties: HashMap<String, Value>,
     ) -> Result<NodeRid, GraphError> {
+        self.op(|db| db.insert_node_with_labels_inner(primary_type, additional_labels, properties))
+    }
+
+    fn insert_node_with_labels_inner(
+        &mut self,
+        primary_type: u16,
+        additional_labels: Vec<u16>,
+        properties: HashMap<String, Value>,
+    ) -> Result<NodeRid, GraphError> {
         let rid = self.insert_node(primary_type, properties)?;
         if !additional_labels.is_empty() {
             self.set_additional_labels(rid.0, &additional_labels)?;
@@ -1669,6 +1905,10 @@ impl Database {
 
     /// Adds an additional label to a node (by type_id). No-op if the label already exists.
     pub fn add_node_label(&mut self, rid: NodeRid, type_id: u16) -> Result<(), GraphError> {
+        self.op(|db| db.add_node_label_inner(rid, type_id))
+    }
+
+    fn add_node_label_inner(&mut self, rid: NodeRid, type_id: u16) -> Result<(), GraphError> {
         let mut labels = self.get_additional_labels(rid)?;
         if !labels.contains(&type_id) {
             labels.push(type_id);
@@ -1679,6 +1919,10 @@ impl Database {
 
     /// Removes an additional label from a node (by type_id).
     pub fn remove_node_label(&mut self, rid: NodeRid, type_id: u16) -> Result<(), GraphError> {
+        self.op(|db| db.remove_node_label_inner(rid, type_id))
+    }
+
+    fn remove_node_label_inner(&mut self, rid: NodeRid, type_id: u16) -> Result<(), GraphError> {
         let labels: Vec<u16> = self
             .get_additional_labels(rid)?
             .into_iter()
@@ -1689,6 +1933,14 @@ impl Database {
 
     /// Adds a label to a node by type name.
     pub fn add_node_label_by_name(
+        &mut self,
+        rid: NodeRid,
+        type_name: &str,
+    ) -> Result<(), GraphError> {
+        self.op(|db| db.add_node_label_by_name_inner(rid, type_name))
+    }
+
+    fn add_node_label_by_name_inner(
         &mut self,
         rid: NodeRid,
         type_name: &str,
@@ -1706,6 +1958,14 @@ impl Database {
         rid: NodeRid,
         type_name: &str,
     ) -> Result<(), GraphError> {
+        self.op(|db| db.remove_node_label_by_name_inner(rid, type_name))
+    }
+
+    fn remove_node_label_by_name_inner(
+        &mut self,
+        rid: NodeRid,
+        type_name: &str,
+    ) -> Result<(), GraphError> {
         let registry = self.load_schema_registry()?;
         let type_id = registry
             .node_type_id(type_name)
@@ -1717,6 +1977,21 @@ impl Database {
     /// Every label must already exist in the schema; an unknown name is an error.
     /// For apps that grow labels dynamically, use `insert_node_with_dynamic_labels`.
     pub fn insert_node_with_label_names(
+        &mut self,
+        primary_type_name: &str,
+        additional_label_names: Vec<&str>,
+        properties: HashMap<String, Value>,
+    ) -> Result<NodeRid, GraphError> {
+        self.op(|db| {
+            db.insert_node_with_label_names_inner(
+                primary_type_name,
+                additional_label_names,
+                properties,
+            )
+        })
+    }
+
+    fn insert_node_with_label_names_inner(
         &mut self,
         primary_type_name: &str,
         additional_label_names: Vec<&str>,
@@ -1756,6 +2031,21 @@ impl Database {
         additional_label_names: Vec<&str>,
         properties: HashMap<String, Value>,
     ) -> Result<(NodeRid, HashMap<String, LabelAssignment>), GraphError> {
+        self.op(|db| {
+            db.insert_node_with_dynamic_labels_inner(
+                primary_type_name,
+                additional_label_names,
+                properties,
+            )
+        })
+    }
+
+    fn insert_node_with_dynamic_labels_inner(
+        &mut self,
+        primary_type_name: &str,
+        additional_label_names: Vec<&str>,
+        properties: HashMap<String, Value>,
+    ) -> Result<(NodeRid, HashMap<String, LabelAssignment>), GraphError> {
         let mut assignments = HashMap::new();
 
         let primary = self.resolve_or_register_node_type(primary_type_name)?;
@@ -1775,6 +2065,14 @@ impl Database {
     /// Adds a label to a node by type name, registering the name dynamically if unknown.
     /// Returns the label's assignment (id and whether it was newly created).
     pub fn add_node_label_dynamic(
+        &mut self,
+        rid: NodeRid,
+        type_name: &str,
+    ) -> Result<LabelAssignment, GraphError> {
+        self.op(|db| db.add_node_label_dynamic_inner(rid, type_name))
+    }
+
+    fn add_node_label_dynamic_inner(
         &mut self,
         rid: NodeRid,
         type_name: &str,
@@ -2170,6 +2468,11 @@ impl Database {
     /// Physically removes deleted slots and compacts the database.
     /// For in-memory databases, simply reconstructs the database.
     pub fn vacuum(&mut self) -> Result<(), GraphError> {
+        if self.tx.is_some() {
+            return Err(GraphError::Transaction(
+                "cannot vacuum while a transaction is open".to_string(),
+            ));
+        }
         let mut new_db = if self.file.is_in_memory() {
             Database::open_in_memory()?
         } else {
@@ -2346,6 +2649,14 @@ impl Database {
         rid: NodeRid,
         patch: HashMap<String, Value>,
     ) -> Result<(), GraphError> {
+        self.op(|db| db.patch_node_properties_inner(rid, patch))
+    }
+
+    fn patch_node_properties_inner(
+        &mut self,
+        rid: NodeRid,
+        patch: HashMap<String, Value>,
+    ) -> Result<(), GraphError> {
         let mut props = self.get_node_properties(rid)?;
         for (k, v) in patch {
             props.insert(k, v);
@@ -2355,6 +2666,14 @@ impl Database {
 
     /// Updates only the specified keys in an edge's properties. Unspecified keys are preserved.
     pub fn patch_edge_properties(
+        &mut self,
+        rid: EdgeRid,
+        patch: HashMap<String, Value>,
+    ) -> Result<(), GraphError> {
+        self.op(|db| db.patch_edge_properties_inner(rid, patch))
+    }
+
+    fn patch_edge_properties_inner(
         &mut self,
         rid: EdgeRid,
         patch: HashMap<String, Value>,
@@ -6704,5 +7023,140 @@ mod tests {
             db.get_node_properties(rid).unwrap().get("n"),
             Some(&json!(3))
         );
+    }
+
+    // ---- Commit boundaries (WAL commit entries) ----
+
+    fn props(pairs: &[(&str, Value)]) -> HashMap<String, Value> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect()
+    }
+
+    /// Dropping a `Database` without `flush` stands in for a crash: the next open recovers
+    /// from the WAL alone.
+    fn crash(db: Database) {
+        drop(db);
+    }
+
+    #[test]
+    fn write_outside_transaction_survives_crash() {
+        let (mut db, path) = make_db();
+        db.apply_schema("node User { id: String }").unwrap();
+        db.insert_node_by_name("User", props(&[("id", json!("u1"))]))
+            .unwrap();
+        crash(db);
+
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 1);
+    }
+
+    #[test]
+    fn uncommitted_transaction_is_discarded_by_crash() {
+        let (mut db, path) = make_db();
+        db.apply_schema("node User { id: String }").unwrap();
+        db.insert_node_by_name("User", props(&[("id", json!("before"))]))
+            .unwrap();
+        db.begin_transaction().unwrap();
+        for i in 0..50 {
+            db.insert_node_by_name("User", props(&[("id", json!(format!("tx{i}")))]))
+                .unwrap();
+        }
+        crash(db);
+
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 1);
+        assert!(db.verify().unwrap().is_empty());
+    }
+
+    #[test]
+    fn committed_transaction_survives_reopen() {
+        let (mut db, path) = make_db();
+        db.apply_schema("node User { id: String }").unwrap();
+        db.begin_transaction().unwrap();
+        db.insert_node_by_name("User", props(&[("id", json!("u1"))]))
+            .unwrap();
+        db.commit_transaction().unwrap();
+        crash(db);
+
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 1);
+    }
+
+    #[test]
+    fn partial_operation_is_discarded_by_crash() {
+        // An operation interrupted half-way (here: its later writes never happen) must not
+        // leave its first writes behind.
+        let (mut db, path) = make_db();
+        db.apply_schema("node User { id: String }").unwrap();
+        let type_id = db
+            .load_schema_registry()
+            .unwrap()
+            .node_type_id("User")
+            .unwrap();
+        db.op_depth += 1; // inside a public write call that has not returned yet
+        PropertyStore::write(&mut db.file, &props(&[("id", json!("orphan"))])).unwrap();
+        db.topo.alloc_node(&mut db.file, type_id).unwrap();
+        crash(db);
+
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.all_live_node_rids().unwrap().len(), 0);
+        assert!(db.verify().unwrap().is_empty());
+    }
+
+    #[test]
+    fn nested_write_calls_commit_once() {
+        // `insert_node_with_label_names` calls other public write methods; only the outermost
+        // call commits, so the WAL holds one commit entry for it.
+        let (mut db, _) = make_db();
+        db.apply_schema("node User { id: String } node Admin { id: String }")
+            .unwrap();
+        db.flush().unwrap();
+        db.insert_node_with_label_names("User", vec!["Admin"], props(&[("id", json!("u"))]))
+            .unwrap();
+        let commits = db.file.wal_commit_count_for_test();
+        assert_eq!(commits, 1);
+    }
+
+    #[test]
+    fn rollback_after_nested_snapshot_restores_pre_begin_state() {
+        // apply_schema takes its own snapshot when it purges fields; it must nest inside an
+        // explicit transaction without breaking the outer rollback.
+        let (mut db, path) = make_db();
+        db.apply_schema("node User { id: String  age: Int }")
+            .unwrap();
+        db.insert_node_by_name("User", props(&[("id", json!("u")), ("age", json!(3))]))
+            .unwrap();
+        db.flush().unwrap();
+
+        db.begin_transaction().unwrap();
+        db.insert_node_by_name("User", props(&[("id", json!("v"))]))
+            .unwrap();
+        db.apply_schema("node User { id: String }").unwrap();
+        db.rollback_transaction().unwrap();
+
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 1);
+        let rid = db.list_nodes(Some("User")).unwrap()[0].0;
+        assert_eq!(
+            db.get_node_properties(rid).unwrap().get("age"),
+            Some(&json!(3))
+        );
+        crash(db);
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 1);
+    }
+
+    #[test]
+    fn transaction_state_errors() {
+        let (mut db, _) = make_db();
+        assert!(db.commit_transaction().is_err());
+        assert!(db.rollback_transaction().is_err());
+        db.begin_transaction().unwrap();
+        assert!(db.begin_transaction().is_err());
+        assert!(db.flush().is_err());
+        db.rollback_transaction().unwrap();
+        assert!(!db.in_transaction());
+        db.flush().unwrap();
     }
 }

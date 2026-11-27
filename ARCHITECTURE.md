@@ -257,13 +257,24 @@ Concurrency is single-writer, single-reader per database file, enforced by an ex
 advisory lock plus an in-process open-file registry (`storage::file`): a second attempt to
 open the same file fails. There is no shared multi-reader access.
 
-> **Crash atomicity is not guaranteed at the API-call level.** The WAL is write-through and has
-> **no commit boundary**: it records page writes, not transaction boundaries. In-process rollback
-> (`take_snapshot` / `restore_snapshot`, which truncates the WAL to the snapshot length) is exact,
-> but a crash *mid-operation* — e.g. partway through a single `insert_node` that writes several
-> pages — replays whatever reached the WAL, so a partially-applied operation can survive recovery.
-> Treat durability as "flushed state, plus a best-effort tail", not as all-or-nothing per call.
-> A WAL commit marker (replay only up to the last committed record) is future work.
+> **Commit boundaries (WAL format 2).** The WAL starts with a *format* entry and carries *commit*
+> entries (reserved page ids `u32::MAX - 1` / `u32::MAX`). Recovery replays only up to the last
+> commit entry and truncates the rest, so a crash never leaves a partial unit of work behind.
+> A unit of work is:
+> - **one public write call** outside an explicit transaction — `Database::op` wraps every public
+>   write method and commits when the outermost call returns (nested calls commit once; one
+>   `execute_cypher` query is one unit);
+> - **one explicit transaction** (`begin_transaction` … `commit_transaction`), which writes no
+>   commit entry until it commits (commit = commit entry + checkpoint).
+>
+> Commit entries are not fsynced on their own: an auto-committed call is atomic but its durability
+> is best effort until the next checkpoint (`flush`, `commit_transaction`, `close`). A checkpoint
+> commits and syncs the WAL before writing the main file, so a crash mid-checkpoint redoes it.
+> Errors do not undo the writes a call made before failing (they commit with the call). Code that
+> writes through `DatabaseFile` directly must `commit_wal()` or `flush()`; uncommitted writes are
+> discarded on the next open. Format-2 entries use a seeded checksum that never matches the
+> format-1 one, so an older ChiffonDB sees a format-2 WAL as empty instead of misapplying it; a
+> format-1 WAL (no format entry) is still replayed in full.
 
 > **Not yet implemented (planned).** True copy-on-write and MVCC — snapshot isolation with
 > non-blocking readers (SWMR) and incremental backups derived from appended pages — are design

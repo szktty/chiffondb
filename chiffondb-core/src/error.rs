@@ -20,6 +20,8 @@ pub enum GraphError {
     ValidationError(String),
     #[error("Unique constraint violation on '{field}': value {value} already exists")]
     UniqueViolation { field: String, value: String },
+    #[error("Transaction error: {0}")]
+    Transaction(String),
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 }
