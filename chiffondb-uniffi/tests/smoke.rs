@@ -149,9 +149,12 @@ fn dynamic_labels_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     conn.apply_schema("node Node {\n  title: String\n}\n".to_string())?;
 
     let a = conn.insert_node("Node".to_string(), r#"{"title":"a"}"#.to_string())?;
-    conn.add_node_label_dynamic(a.clone(), "Idea".to_string())?;
-    let labels = conn.get_node_labels(a.clone())?;
-    assert!(labels.contains("Node") && labels.contains("Idea"), "{labels}");
+    conn.add_node_label_dynamic(a, "Idea".to_string())?;
+    let labels = conn.get_node_labels(a)?;
+    assert!(
+        labels.contains("Node") && labels.contains("Idea"),
+        "{labels}"
+    );
     assert_eq!(conn.count_nodes(Some("Idea".to_string()))?, 1);
 
     conn.remove_node_label(a, "Idea".to_string())?;
