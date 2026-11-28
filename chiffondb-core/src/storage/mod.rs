@@ -1,5 +1,6 @@
 pub mod buffer;
 pub mod file;
+pub mod history;
 pub mod index;
 pub mod label_index;
 pub mod page;

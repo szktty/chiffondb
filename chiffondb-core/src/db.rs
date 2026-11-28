@@ -21,6 +21,10 @@ use crate::storage::value::{decode_label_list, encode_label_list, encode_value, 
 use crate::traversal::command::PropertyPath;
 use crate::traversal::executor::{EdgeId, GraphAccess, NodeId};
 
+mod history;
+use history::HistoryState;
+pub use history::{Annotations, RecordChange, TransactionFilter, TransactionInfo};
+
 pub type NodeList = Vec<(NodeRid, HashMap<String, Value>)>;
 /// Carries the edge type id so callers can resolve the type name: nodes have
 /// `get_node_labels`, but edges have no equivalent lookup.
@@ -65,6 +69,8 @@ struct FieldPurge {
     type_id: u16,
     /// Fields declared both before and after the change; everything else is dropped.
     keep: HashSet<String>,
+    /// Fields declared before but not after: the dropped values the history records.
+    dropped: HashSet<String>,
     /// Indexed fields that are going away, whose index entries must be removed (nodes only).
     dropped_indexed: Vec<PropertyPath>,
 }
@@ -110,6 +116,8 @@ pub const MAX_REPORTED_FAILURES: usize = 100;
 pub(crate) struct DbSnapshot {
     pub(crate) topo: TopologyStore,
     pub(crate) file: FileSnapshot,
+    history_open_start: Option<u64>,
+    history_pending_len: usize,
 }
 
 /// Main entry point for ChiffonDB.
@@ -128,6 +136,8 @@ pub struct Database {
     clock: Clock,
     /// Id the next created record takes instead of a fresh one (see `insert_with_record_id`).
     reuse_id: Option<u64>,
+    /// Change-history bookkeeping (see `db/history.rs`).
+    history: HistoryState,
 }
 
 /// Source of the system times, in UTC milliseconds. Replaceable for tests (`set_clock`).
@@ -170,7 +180,11 @@ impl Database {
         // Topology, property, and directory pages now grow on the append tail and resolve
         // through page directories (no fixed segment), so there is nothing to pre-allocate.
         file.flush()?;
-        Ok(Self {
+        Ok(Self::with_file(file))
+    }
+
+    fn with_file(file: DatabaseFile) -> Self {
+        Self {
             file,
             topo: TopologyStore::new(),
             declared_fields: None,
@@ -178,21 +192,14 @@ impl Database {
             op_depth: 0,
             clock: system_clock(),
             reuse_id: None,
-        })
+            history: HistoryState::new(),
+        }
     }
 
     /// Creates an in-memory database. Operates entirely in memory without any files.
     pub fn open_in_memory() -> Result<Self, GraphError> {
         let file = DatabaseFile::create_in_memory()?;
-        Ok(Self {
-            file,
-            topo: TopologyStore::new(),
-            declared_fields: None,
-            tx: None,
-            op_depth: 0,
-            clock: system_clock(),
-            reuse_id: None,
-        })
+        Ok(Self::with_file(file))
     }
 
     /// Opens an existing database with default options.
@@ -205,15 +212,7 @@ impl Database {
     /// so the stateless `TopologyStore` needs nothing to restore.
     pub fn open_with_options(path: &Path, opts: &OpenOptions) -> Result<Self, GraphError> {
         let file = DatabaseFile::open_with_options(path, opts)?;
-        Ok(Self {
-            file,
-            topo: TopologyStore::new(),
-            declared_fields: None,
-            tx: None,
-            op_depth: 0,
-            clock: system_clock(),
-            reuse_id: None,
-        })
+        Ok(Self::with_file(file))
     }
 
     /// Returns `(resident_pages, capacity)` of the page cache for the file backend,
@@ -257,13 +256,20 @@ impl Database {
         Ok(())
     }
 
-    /// Commits the open transaction and flushes all writes to disk.
+    /// Commits the open transaction and flushes all writes to disk. A transaction that changed
+    /// anything becomes one entry of the change history.
     pub fn commit_transaction(&mut self) -> Result<(), GraphError> {
-        if self.tx.take().is_none() {
+        if self.tx.is_none() {
             return Err(GraphError::Transaction(
                 "no transaction is open".to_string(),
             ));
         }
+        let finished = self
+            .finish_history_tx()
+            .and_then(|()| self.persist_history_header());
+        self.tx = None;
+        self.history.annotations.clear();
+        finished?;
         self.file.flush()
     }
 
@@ -272,6 +278,7 @@ impl Database {
         match self.tx.take() {
             Some(snap) => {
                 self.restore_snapshot(snap);
+                self.history.annotations.clear();
                 Ok(())
             }
             None => Err(GraphError::Transaction(
@@ -291,7 +298,8 @@ impl Database {
     /// calls another) commits once, at the outermost level.
     ///
     /// Errors do not undo the writes `f` made before failing; they are committed with the
-    /// rest, as before commit boundaries existed.
+    /// rest, as before commit boundaries existed (see `op_atomic`). The outermost call also
+    /// writes the change history of what `f` did, so the history matches the data either way.
     pub fn op<T>(
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, GraphError>,
@@ -299,10 +307,34 @@ impl Database {
         self.op_depth += 1;
         let result = f(self);
         self.op_depth -= 1;
-        if self.op_depth == 0 && self.tx.is_none() {
-            self.file.commit_wal()?;
+        if self.op_depth == 0 {
+            let mut recorded = self.flush_pending_history();
+            if self.tx.is_none() {
+                recorded = recorded.and_then(|()| self.finish_history_tx());
+            }
+            recorded = recorded.and_then(|()| self.persist_history_header());
+            if self.tx.is_none() {
+                self.file.commit_wal()?;
+            }
+            recorded?;
         }
         result
+    }
+
+    /// Like `op`, but a failing `f` leaves no trace: its writes are rolled back. Costs a
+    /// snapshot per call, which copies the whole database for the in-memory backend.
+    pub fn op_atomic<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, GraphError>,
+    ) -> Result<T, GraphError> {
+        self.op(|db| {
+            let snapshot = db.take_snapshot();
+            let result = f(db);
+            if result.is_err() {
+                db.restore_snapshot(snapshot);
+            }
+            result
+        })
     }
 
     // ---- Stable record ids and system times ----
@@ -319,13 +351,15 @@ impl Database {
     /// Gives a newly allocated record its stable id: the pending reused id, or a fresh one.
     fn bind_record_id(&mut self, kind: RecordKind, rid: RecordId) -> Result<u64, GraphError> {
         let now = self.now();
-        match self.reuse_id.take() {
+        let id = match self.reuse_id.take() {
             Some(id) => {
                 RecordIds::new(&mut self.file).rebind(id, kind, rid, now, true)?;
-                Ok(id)
+                id
             }
-            None => RecordIds::new(&mut self.file).assign(kind, rid, now),
-        }
+            None => RecordIds::new(&mut self.file).assign(kind, rid, now)?,
+        };
+        self.note_created(id);
+        Ok(id)
     }
 
     /// Advances the updated time of a record (no-op for an unassigned id).
@@ -435,15 +469,7 @@ impl Database {
         if file.header.version == crate::storage::file::VERSION {
             return Ok(false);
         }
-        let mut db = Self {
-            file,
-            topo: TopologyStore::new(),
-            declared_fields: None,
-            tx: None,
-            op_depth: 0,
-            clock: system_clock(),
-            reuse_id: None,
-        };
+        let mut db = Self::with_file(file);
         for rid in db.all_live_node_rids()? {
             let mut node = db.topo.read_node(&mut db.file, rid)?;
             if node.record_id == 0 {
@@ -568,6 +594,7 @@ impl Database {
             return Err(GraphError::NodeNotFound(format!("{:?}", rid)));
         }
         let mut node = self.topo.read_node(&mut self.file, rid)?;
+        self.note_existing(node.record_id)?;
         match load_schema(&mut self.file) {
             Ok(ast) => {
                 let (node_assignments, edge_assignments) =
@@ -665,6 +692,7 @@ impl Database {
             // Reclaim each cascaded edge's property before freeing the edge itself (A-2); the
             // topology delete_edge only frees the edge's slot, not its property pages.
             if let Ok(edge) = self.topo.read_edge(&mut self.file, eid) {
+                self.note_existing(edge.record_id)?;
                 if let Some(pref) = edge.property_ref {
                     PropertyStore::free(&mut self.file, pref)?;
                 }
@@ -678,6 +706,7 @@ impl Database {
         // Read the node record once: it yields both the primary type (for the index removal) and
         // the property RID (for the space reclaim below) — no extra read path (O-1).
         let node = self.topo.read_node(&mut self.file, rid)?;
+        self.note_existing(node.record_id)?;
         let primary_type = node.node_type_id;
         let node_pref = node.property_ref;
         let node_lref = node.label_ref;
@@ -789,6 +818,7 @@ impl Database {
             return Err(GraphError::EdgeNotFound(format!("{:?}", rid)));
         }
         let edge = self.topo.read_edge(&mut self.file, rid)?;
+        self.note_existing(edge.record_id)?;
         match load_schema(&mut self.file) {
             Ok(ast) => {
                 let (node_assignments, edge_assignments) =
@@ -846,6 +876,7 @@ impl Database {
         // Reclaim the edge's property and label-list space before freeing the topology slot
         // (A-2, O-1).
         let edge = self.topo.read_edge(&mut self.file, rid)?;
+        self.note_existing(edge.record_id)?;
         if let Some(pref) = edge.property_ref {
             PropertyStore::free(&mut self.file, pref)?;
         }
@@ -925,17 +956,28 @@ impl Database {
         let ast = crate::schema::parser::parse(schema_text)?;
         crate::schema::validator::validate(&ast)?;
 
-        let (node_purges, edge_purges) = match load_schema(&mut self.file) {
-            Ok(old) => self.plan_field_purges(&old, &ast)?,
-            Err(GraphError::SchemaError(_)) => (Vec::new(), Vec::new()),
+        let (old_text, (node_purges, edge_purges)) = match load_schema(&mut self.file) {
+            Ok(old) => (
+                Some(crate::schema::unparse::unparse(&old)),
+                self.plan_field_purges(&old, &ast)?,
+            ),
+            Err(GraphError::SchemaError(_)) => (None, (Vec::new(), Vec::new())),
             Err(e) => return Err(e),
         };
+        let new_text = crate::schema::unparse::unparse(&ast);
         if node_purges.is_empty() && edge_purges.is_empty() {
-            return crate::schema::store::save_schema(&mut self.file, &ast);
+            crate::schema::store::save_schema(&mut self.file, &ast)?;
+            return self.log_schema_changed(old_text.as_deref(), &new_text);
         }
 
         let snapshot = self.take_snapshot();
-        let result = self.save_schema_and_purge(&ast, &node_purges, &edge_purges);
+        let result = self.save_schema_and_purge(
+            &ast,
+            &node_purges,
+            &edge_purges,
+            old_text.as_deref(),
+            &new_text,
+        );
         if result.is_err() {
             self.restore_snapshot(snapshot);
         }
@@ -947,8 +989,11 @@ impl Database {
         ast: &crate::schema::ast::SchemaAst,
         node_purges: &[FieldPurge],
         edge_purges: &[FieldPurge],
+        old_text: Option<&str>,
+        new_text: &str,
     ) -> Result<(), GraphError> {
         crate::schema::store::save_schema(&mut self.file, ast)?;
+        self.log_schema_changed(old_text, new_text)?;
         for purge in node_purges {
             self.purge_node_fields(purge)?;
         }
@@ -1009,6 +1054,10 @@ impl Database {
                     .intersection(&new_names)
                     .map(|n| n.to_string())
                     .collect(),
+                dropped: old_names
+                    .difference(&new_names)
+                    .map(|n| n.to_string())
+                    .collect(),
                 dropped_indexed: old_fields
                     .iter()
                     .filter(|f| (f.indexed || f.unique) && !new_names.contains(f.name.as_str()))
@@ -1041,6 +1090,7 @@ impl Database {
             if props.keys().all(|key| purge.keep.contains(key)) {
                 continue;
             }
+            self.log_dropped_values(node.record_id, &props, purge)?;
             self.remove_index_entries(purge.type_id, rid, &props, &purge.dropped_indexed)?;
             props.retain(|key, _| purge.keep.contains(key));
             node.property_ref = if props.is_empty() {
@@ -1069,6 +1119,7 @@ impl Database {
             if props.keys().all(|key| purge.keep.contains(key)) {
                 continue;
             }
+            self.log_dropped_values(edge.record_id, &props, purge)?;
             props.retain(|key, _| purge.keep.contains(key));
             edge.property_ref = if props.is_empty() {
                 None
@@ -1077,6 +1128,28 @@ impl Database {
             };
             self.topo.write_edge(&mut self.file, &edge)?;
             PropertyStore::free(&mut self.file, old_pref)?;
+        }
+        Ok(())
+    }
+
+    /// Records the values a schema change drops from one record. Leftovers of fields removed
+    /// earlier are not declared before the change either, so they are not recorded.
+    fn log_dropped_values(
+        &mut self,
+        record_id: u64,
+        props: &HashMap<String, Value>,
+        purge: &FieldPurge,
+    ) -> Result<(), GraphError> {
+        let mut dropped: Vec<(&String, &Value)> = props
+            .iter()
+            .filter(|(key, _)| purge.dropped.contains(*key))
+            .collect();
+        dropped.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in dropped {
+            self.log_change(
+                record_id,
+                history::property_changed(record_id, key, Some(value), None),
+            )?;
         }
         Ok(())
     }
@@ -1282,7 +1355,11 @@ impl Database {
         }
 
         let snapshot = self.take_snapshot();
-        let result = self.rename_field_records(&ast, kind, type_id, old_name, new_name, indexed);
+        let result = self
+            .log_field_renamed(kind, type_name, old_name, new_name)
+            .and_then(|()| {
+                self.rename_field_records(&ast, kind, type_id, old_name, new_name, indexed)
+            });
         if result.is_err() {
             self.restore_snapshot(snapshot);
         }
@@ -1361,6 +1438,7 @@ impl Database {
         // Only nodes have property indexes and unique constraints.
         let indexed = kind == RecordKind::Node && (field.indexed || field.unique);
         let unique = kind == RecordKind::Node && field.unique;
+        let from_text = crate::schema::unparse::unparse_type_expr(&field.type_expr);
         field.type_expr = to.clone();
 
         // Find the unconvertible values before writing anything, so a rejected change costs no
@@ -1388,8 +1466,14 @@ impl Database {
         }
 
         let snapshot = self.take_snapshot();
+        let to_text = crate::schema::unparse::unparse_type_expr(&to);
         let result = self
-            .convert_field_records(&ast, kind, type_id, &rids, field_name, &to, indexed, unique);
+            .log_field_type_changed(kind, type_name, field_name, &from_text, &to_text)
+            .and_then(|()| {
+                self.convert_field_records(
+                    &ast, kind, type_id, &rids, field_name, &to, indexed, unique,
+                )
+            });
         match result {
             Ok(converted) => {
                 outcome.converted = converted;
@@ -1463,10 +1547,27 @@ impl Database {
                     PropertyIndex::new(&mut self.file).add(key, rid)?;
                 }
             }
+            let record_id = self.record_id_of(kind, rid)?;
+            self.log_change(
+                record_id,
+                history::property_changed(
+                    record_id,
+                    field_name,
+                    Some(&old_value),
+                    Some(&new_value),
+                ),
+            )?;
             props.insert(field_name.to_string(), new_value);
             self.replace_raw_props(kind, rid, &props)?;
         }
         Ok(converted)
+    }
+
+    fn record_id_of(&mut self, kind: RecordKind, rid: RecordId) -> Result<u64, GraphError> {
+        Ok(match kind {
+            RecordKind::Node => self.topo.read_node(&mut self.file, rid)?.record_id,
+            RecordKind::Edge => self.topo.read_edge(&mut self.file, rid)?.record_id,
+        })
     }
 
     fn schema_type_id(&mut self, kind: RecordKind, type_name: &str) -> Result<u16, GraphError> {
@@ -1887,6 +1988,9 @@ impl Database {
         } else {
             let (id, created) =
                 register_dynamic_type(&mut self.file, DynamicTypeKind::Edge, type_name)?;
+            if created {
+                self.log_label_registered(RecordKind::Edge, type_name)?;
+            }
             LabelAssignment { id, created }
         };
         self.add_edge_label(rid, a.id)?;
@@ -1926,6 +2030,7 @@ impl Database {
         rid: RecordId,
         labels: &[u16],
     ) -> Result<(), GraphError> {
+        self.note_existing_edge(rid)?;
         let mut edge = self.topo.read_edge(&mut self.file, rid)?;
         let mut normalized = Vec::with_capacity(labels.len());
         for &id in labels {
@@ -2217,6 +2322,9 @@ impl Database {
             return Ok(LabelAssignment { id, created: false });
         }
         let (id, created) = register_dynamic_type(&mut self.file, DynamicTypeKind::Node, name)?;
+        if created {
+            self.log_label_registered(RecordKind::Node, name)?;
+        }
         Ok(LabelAssignment { id, created })
     }
 
@@ -2287,6 +2395,7 @@ impl Database {
     /// single write-through point for additional labels, so all callers share the invariant
     /// that a node's stored additional labels never repeat or shadow its primary type.
     fn set_additional_labels(&mut self, rid: RecordId, labels: &[u16]) -> Result<(), GraphError> {
+        self.note_existing_node(rid)?;
         let mut node = self.topo.read_node(&mut self.file, rid)?;
         let mut normalized = Vec::with_capacity(labels.len());
         for &id in labels {
@@ -2703,6 +2812,16 @@ impl Database {
     /// Copies the schema and every live node and edge into `dst`, which must be empty. Record
     /// ids are not preserved; edges are re-pointed through the old→new node id map.
     fn copy_live_contents_into(&mut self, dst: &mut Database) -> Result<(), GraphError> {
+        // The copy recreates records, which must not become history of their own: the history
+        // is copied verbatim at the end instead.
+        dst.history.enabled = false;
+        let copied = self.copy_records_into(dst);
+        dst.history.enabled = true;
+        copied?;
+        self.copy_history_into(dst)
+    }
+
+    fn copy_records_into(&mut self, dst: &mut Database) -> Result<(), GraphError> {
         // Records keep their type ids across the copy, so the schema is copied verbatim rather
         // than re-saved from the AST, which would renumber the types by definition order and
         // drop dynamically registered names.
@@ -3043,6 +3162,8 @@ impl Database {
         DbSnapshot {
             topo: self.topo.clone(),
             file: self.file.snapshot(),
+            history_open_start: self.history.open_start,
+            history_pending_len: self.history.pending_len(),
         }
     }
 
@@ -3057,6 +3178,8 @@ impl Database {
         self.file.restore(snap.file);
         // A later schema write can reuse the rolled-back version number and root page.
         self.declared_fields = None;
+        self.history.open_start = snap.history_open_start;
+        self.history.truncate_pending(snap.history_pending_len);
     }
 
     // ---- Integrity check ----
@@ -5629,13 +5752,15 @@ mod tests {
             db.remove_edge_label(e, 3).unwrap();
         };
         churn(&mut db);
-        let pages = db.file.page_count().unwrap();
+        // Label lists live in property pages; the change history grows with every change by
+        // design, so the file as a whole does.
+        let pages = db.file.header.property_dir_len;
 
         for _ in 0..2000 {
             churn(&mut db);
         }
 
-        assert_eq!(db.file.page_count().unwrap(), pages);
+        assert_eq!(db.file.header.property_dir_len, pages);
         assert!(db.get_additional_labels(a).unwrap().is_empty());
         assert!(db.get_edge_additional_labels(e).unwrap().is_empty());
     }
@@ -5661,19 +5786,16 @@ mod tests {
             db.delete_node(a).unwrap();
             db.delete_node(b).unwrap();
         };
-        // Stable record ids are never reused, so the record-id table grows with every record
-        // ever created (by design); only the other pages must stay put.
-        let non_id_pages = |db: &mut Database| {
-            db.file.page_count().unwrap() as usize - db.file.record_id_page_count()
-        };
+        // Label lists live in property pages. The record-id table and the change history grow
+        // with every record ever created (by design), so the file as a whole does.
         cycle(&mut db);
-        let pages = non_id_pages(&mut db);
+        let pages = db.file.header.property_dir_len;
 
         for _ in 0..200 {
             cycle(&mut db);
         }
 
-        assert_eq!(non_id_pages(&mut db), pages);
+        assert_eq!(db.file.header.property_dir_len, pages);
         assert_eq!(db.count_nodes(None).unwrap(), 0);
     }
 
@@ -7737,22 +7859,14 @@ mod tests {
         let mut page = db.file.header.serialize();
         page[8..12].copy_from_slice(&crate::storage::file::UPGRADABLE_VERSION.to_le_bytes());
         page[24..32].fill(0);
-        page[80..88].fill(0);
+        page[80..120].fill(0);
         db.file.write_page(0, &page).unwrap();
         db.file.flush().unwrap();
     }
 
     /// A `Database` over a file opened for upgrade, as `upgrade_file` builds it.
     fn upgrade_db(path: &std::path::Path) -> Database {
-        Database {
-            file: DatabaseFile::open_for_upgrade(path).unwrap(),
-            topo: TopologyStore::new(),
-            declared_fields: None,
-            tx: None,
-            op_depth: 0,
-            clock: system_clock(),
-            reuse_id: None,
-        }
+        Database::with_file(DatabaseFile::open_for_upgrade(path).unwrap())
     }
 
     #[test]
@@ -7819,5 +7933,507 @@ mod tests {
         assert!(Database::upgrade_file(&path).unwrap());
         let mut db = Database::open(&path).unwrap();
         assert!(db.verify().unwrap().is_empty());
+    }
+
+    // ---- Change history ----
+
+    fn kinds(changes: &[Value]) -> Vec<String> {
+        changes
+            .iter()
+            .map(|c| c["kind"].as_str().unwrap_or("").to_string())
+            .collect()
+    }
+
+    fn last_tx(db: &mut Database) -> (TransactionInfo, Vec<Value>) {
+        let seq = db.list_transactions(&TransactionFilter::default()).unwrap()[0].seq;
+        db.transaction_changes(seq).unwrap().unwrap()
+    }
+
+    fn history_kinds(db: &mut Database, id: u64) -> Vec<String> {
+        let changes: Vec<Value> = db
+            .record_history(id, 0, None)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.change)
+            .collect();
+        kinds(&changes)
+    }
+
+    #[test]
+    fn each_write_call_outside_a_transaction_is_one_history_transaction() {
+        let (mut db, _) = user_db();
+        let clock = manual_clock(&mut db);
+        set_now(&clock, 5_000);
+        let a = add_user(&mut db, "a");
+        let id = db.node_record_id(a).unwrap();
+
+        let (info, changes) = last_tx(&mut db);
+        assert_eq!(info.committed_at, 5_000);
+        assert!(info.annotations.is_empty());
+        assert_eq!(
+            changes,
+            vec![
+                json!({"kind": "node_created", "id": id, "type": "User", "labels": [],
+                        "props": {"id": "a"}})
+            ]
+        );
+        // apply_schema in `user_db` was the first.
+        assert_eq!(info.seq, 2);
+    }
+
+    #[test]
+    fn an_update_records_only_the_changed_declared_fields() {
+        let (mut db, _) = make_db();
+        db.apply_schema("node User { id: String  name: String  age: Int }")
+            .unwrap();
+        let a = db
+            .insert_node_by_name(
+                "User",
+                props(&[("id", json!("a")), ("name", json!("A")), ("age", json!(1))]),
+            )
+            .unwrap();
+        let id = db.node_record_id(a).unwrap();
+        db.patch_node_properties(a, props(&[("name", json!("B")), ("age", json!(1))]))
+            .unwrap();
+        let (_, changes) = last_tx(&mut db);
+        assert_eq!(
+            changes,
+            vec![json!({"kind": "property_changed", "id": id, "name": "name",
+                        "before": "A", "after": "B"})]
+        );
+
+        db.update_node_properties(a, props(&[("id", json!("a"))]))
+            .unwrap();
+        let (_, changes) = last_tx(&mut db);
+        assert_eq!(
+            changes,
+            vec![
+                json!({"kind": "property_changed", "id": id, "name": "age", "before": 1}),
+                json!({"kind": "property_changed", "id": id, "name": "name", "before": "B"}),
+            ]
+        );
+
+        // A call that changes nothing records nothing.
+        let before = db.list_transactions(&TransactionFilter::default()).unwrap();
+        db.patch_node_properties(a, props(&[("id", json!("a"))]))
+            .unwrap();
+        assert_eq!(
+            db.list_transactions(&TransactionFilter::default()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn an_explicit_transaction_is_one_history_transaction_with_its_annotations() {
+        let (mut db, _) = user_db();
+        db.begin_transaction_with(Annotations::from([
+            ("op".to_string(), "import".to_string()),
+            ("source".to_string(), "ui".to_string()),
+        ]))
+        .unwrap();
+        let a = add_user(&mut db, "a");
+        let b = add_user(&mut db, "b");
+        db.insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            .unwrap();
+        // Not visible until committed.
+        let id_a = db.node_record_id(a).unwrap();
+        assert!(db.record_history(id_a, 0, None).unwrap().is_empty());
+        db.commit_transaction().unwrap();
+
+        let (info, changes) = last_tx(&mut db);
+        assert_eq!(
+            info.annotations.get("op").map(String::as_str),
+            Some("import")
+        );
+        assert_eq!(
+            kinds(&changes),
+            vec!["node_created", "node_created", "edge_created"]
+        );
+        let id_b = db.node_record_id(b).unwrap();
+        assert_eq!(changes[2]["src"], json!(id_a));
+        assert_eq!(changes[2]["dst"], json!(id_b));
+
+        let filter = TransactionFilter {
+            annotations: Annotations::from([("op".to_string(), "import".to_string())]),
+            ..Default::default()
+        };
+        let found = db.list_transactions(&filter).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].seq, info.seq);
+        let history = db.record_history(id_a, 0, None).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].transaction, info);
+    }
+
+    #[test]
+    fn a_rolled_back_transaction_leaves_no_history() {
+        let (mut db, _) = user_db();
+        let a = add_user(&mut db, "a");
+        let id = db.node_record_id(a).unwrap();
+        let before = db.list_transactions(&TransactionFilter::default()).unwrap();
+
+        db.begin_transaction_with(Annotations::from([("op".to_string(), "x".to_string())]))
+            .unwrap();
+        db.patch_node_properties(a, props(&[("id", json!("b"))]))
+            .unwrap();
+        add_user(&mut db, "c");
+        db.rollback_transaction().unwrap();
+
+        assert_eq!(
+            db.list_transactions(&TransactionFilter::default()).unwrap(),
+            before
+        );
+        assert_eq!(history_kinds(&mut db, id), vec!["node_created"]);
+        // The next transaction starts clean: no leftover annotations.
+        add_user(&mut db, "d");
+        assert!(last_tx(&mut db).0.annotations.is_empty());
+    }
+
+    #[test]
+    fn deleting_a_node_records_its_edges_first_then_the_node() {
+        let (mut db, _) = user_db();
+        let a = add_user(&mut db, "a");
+        let b = add_user(&mut db, "b");
+        let e = db.insert_edge_by_name("KNOWS", a, b, props(&[])).unwrap();
+        let id_e = db.edge_record_id(e).unwrap();
+        let id_a = db.node_record_id(a).unwrap();
+        db.delete_node(a).unwrap();
+
+        let (_, changes) = last_tx(&mut db);
+        assert_eq!(kinds(&changes), vec!["edge_deleted", "node_deleted"]);
+        assert_eq!(changes[0]["id"], json!(id_e));
+        assert_eq!(changes[1]["props"], json!({"id": "a"}));
+        assert_eq!(
+            history_kinds(&mut db, id_a),
+            vec!["node_deleted", "node_created"]
+        );
+    }
+
+    #[test]
+    fn label_changes_are_recorded_for_nodes_and_edges() {
+        let (mut db, _) = user_db();
+        let a = add_user(&mut db, "a");
+        let b = add_user(&mut db, "b");
+        let e = db
+            .insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            .unwrap();
+        let (id_a, id_e) = (db.node_record_id(a).unwrap(), db.edge_record_id(e).unwrap());
+
+        db.add_node_label_by_name(a, "Admin").unwrap();
+        assert_eq!(
+            last_tx(&mut db).1,
+            vec![json!({"kind": "label_added", "id": id_a, "label": "Admin"})]
+        );
+        db.remove_node_label_by_name(a, "Admin").unwrap();
+        assert_eq!(kinds(&last_tx(&mut db).1), vec!["label_removed"]);
+
+        db.add_edge_label_dynamic(e, "CLOSE").unwrap();
+        assert_eq!(
+            last_tx(&mut db).1,
+            vec![
+                json!({"kind": "label_registered", "record_kind": "edge", "label": "CLOSE"}),
+                json!({"kind": "label_added", "id": id_e, "label": "CLOSE"}),
+            ]
+        );
+
+        // A dynamic insert is one created entry that already carries its labels.
+        db.insert_node_with_dynamic_labels("User", vec!["Pinned"], props(&[("id", json!("c"))]))
+            .unwrap();
+        let (_, changes) = last_tx(&mut db);
+        assert_eq!(kinds(&changes), vec!["label_registered", "node_created"]);
+        assert_eq!(changes[1]["labels"], json!(["Pinned"]));
+    }
+
+    #[test]
+    fn schema_changes_record_what_the_schema_text_cannot_restore() {
+        let (mut db, _) = make_db();
+        db.apply_schema("node User { id: String  note: String  age: String }")
+            .unwrap();
+        let (_, changes) = last_tx(&mut db);
+        assert_eq!(kinds(&changes), vec!["schema_changed"]);
+        assert!(changes[0].get("before").is_none());
+
+        let a = db
+            .insert_node_by_name(
+                "User",
+                props(&[
+                    ("id", json!("a")),
+                    ("note", json!("n")),
+                    ("age", json!(" 42 ")),
+                ]),
+            )
+            .unwrap();
+        let id = db.node_record_id(a).unwrap();
+
+        // Removing a field records the value it drops.
+        db.apply_schema("node User { id: String  age: String }")
+            .unwrap();
+        let (_, changes) = last_tx(&mut db);
+        assert_eq!(kinds(&changes), vec!["schema_changed", "property_changed"]);
+        assert_eq!(
+            changes[1],
+            json!({"kind": "property_changed", "id": id, "name": "note", "before": "n"})
+        );
+
+        // A rename is one entry.
+        db.rename_node_field("User", "age", "years").unwrap();
+        assert_eq!(
+            last_tx(&mut db).1,
+            vec![
+                json!({"kind": "field_renamed", "record_kind": "node", "type": "User",
+                        "from": "age", "to": "years"})
+            ]
+        );
+
+        // A type change records each converted value.
+        db.change_node_field_type("User", "years", "Int", OnConversionFailure::Reject)
+            .unwrap();
+        assert_eq!(
+            last_tx(&mut db).1,
+            vec![
+                json!({"kind": "field_type_changed", "record_kind": "node", "type": "User",
+                       "name": "years", "from": "String", "to": "Int"}),
+                json!({"kind": "property_changed", "id": id, "name": "years",
+                       "before": " 42 ", "after": 42}),
+            ]
+        );
+
+        // Re-applying the same schema records nothing.
+        let before = db.list_transactions(&TransactionFilter::default()).unwrap();
+        let text = db.get_schema_text().unwrap();
+        db.apply_schema(&text).unwrap();
+        assert_eq!(
+            db.list_transactions(&TransactionFilter::default()).unwrap(),
+            before
+        );
+    }
+
+    #[test]
+    fn leftover_values_of_removed_fields_are_not_history() {
+        let (mut db, _) = make_db();
+        db.apply_schema("node User { id: String  note: String }")
+            .unwrap();
+        let a = db
+            .insert_node_by_name("User", props(&[("id", json!("a")), ("note", json!("n"))]))
+            .unwrap();
+        let id = db.node_record_id(a).unwrap();
+        // Bypass the purge so a leftover value stays in the record.
+        let ast = crate::schema::parser::parse("node User { id: String }").unwrap();
+        crate::schema::store::save_schema(&mut db.file, &ast).unwrap();
+        db.file.commit_wal().unwrap();
+
+        db.patch_node_properties(a, props(&[("id", json!("b"))]))
+            .unwrap();
+        assert_eq!(
+            last_tx(&mut db).1,
+            vec![json!({"kind": "property_changed", "id": id, "name": "id",
+                        "before": "a", "after": "b"})]
+        );
+    }
+
+    #[test]
+    fn list_transactions_pages_and_filters_by_time() {
+        let (mut db, _) = user_db();
+        let clock = manual_clock(&mut db);
+        for (i, t) in [100, 200, 300, 400].into_iter().enumerate() {
+            set_now(&clock, t);
+            add_user(&mut db, &format!("u{i}"));
+        }
+        let all = db.list_transactions(&TransactionFilter::default()).unwrap();
+        // Newest first; the schema transaction comes last.
+        let seqs: Vec<u64> = all.iter().map(|t| t.seq).collect();
+        assert_eq!(seqs, vec![5, 4, 3, 2, 1]);
+
+        let page = db
+            .list_transactions(&TransactionFilter {
+                limit: 2,
+                before_seq: Some(5),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(page.iter().map(|t| t.seq).collect::<Vec<_>>(), vec![4, 3]);
+
+        let window = db
+            .list_transactions(&TransactionFilter {
+                since_ms: Some(200),
+                until_ms: Some(400),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(
+            window.iter().map(|t| t.committed_at).collect::<Vec<_>>(),
+            vec![300, 200]
+        );
+        assert!(db.transaction_changes(99).unwrap().is_none());
+    }
+
+    #[test]
+    fn record_history_pages_by_sequence_number() {
+        let (mut db, _) = user_db();
+        let a = add_user(&mut db, "a");
+        let id = db.node_record_id(a).unwrap();
+        for v in ["b", "c", "d"] {
+            db.patch_node_properties(a, props(&[("id", json!(v))]))
+                .unwrap();
+        }
+        let all = db.record_history(id, 0, None).unwrap();
+        let afters: Vec<Value> = all.iter().map(|c| c.change["after"].clone()).collect();
+        assert_eq!(
+            afters,
+            vec![json!("d"), json!("c"), json!("b"), Value::Null]
+        );
+
+        let older = db
+            .record_history(id, 2, Some(all[1].transaction.seq))
+            .unwrap();
+        assert_eq!(older.len(), 2);
+        assert_eq!(older[0].change["after"], json!("b"));
+        assert_eq!(older[1].change["kind"], json!("node_created"));
+        assert!(db.record_history(9_999, 0, None).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_recreated_record_continues_its_history() {
+        let (mut db, _) = user_db();
+        let a = add_user(&mut db, "a");
+        let id = db.node_record_id(a).unwrap();
+        db.delete_node(a).unwrap();
+        db.insert_with_record_id(id, |db| {
+            db.insert_node_by_name("User", props(&[("id", json!("a"))]))
+        })
+        .unwrap();
+        assert_eq!(
+            history_kinds(&mut db, id),
+            vec!["node_created", "node_deleted", "node_created"]
+        );
+    }
+
+    #[test]
+    fn history_follows_the_commit_boundaries_across_a_crash() {
+        let (mut db, path) = user_db();
+        let a = add_user(&mut db, "a");
+        let id = db.node_record_id(a).unwrap();
+        db.begin_transaction().unwrap();
+        db.patch_node_properties(a, props(&[("id", json!("b"))]))
+            .unwrap();
+        crash(db);
+
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(history_kinds(&mut db, id), vec!["node_created"]);
+        assert_eq!(
+            db.list_transactions(&TransactionFilter::default())
+                .unwrap()
+                .len(),
+            2
+        );
+        // The log is appendable after recovery.
+        let a = match db.resolve_record_id(id).unwrap() {
+            Some(RecordRef::Node(rid)) => rid,
+            other => panic!("unexpected {other:?}"),
+        };
+        db.patch_node_properties(a, props(&[("id", json!("c"))]))
+            .unwrap();
+        assert_eq!(
+            history_kinds(&mut db, id),
+            vec!["property_changed", "node_created"]
+        );
+    }
+
+    #[test]
+    fn vacuum_keeps_the_history() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.apply_schema("node User { id: String }").unwrap();
+        let a = add_user(&mut db, "a");
+        let b = add_user(&mut db, "b");
+        let id = db.node_record_id(b).unwrap();
+        db.delete_node(a).unwrap();
+        db.patch_node_properties(b, props(&[("id", json!("c"))]))
+            .unwrap();
+        let before = db.list_transactions(&TransactionFilter::default()).unwrap();
+        let history = db.record_history(id, 0, None).unwrap();
+
+        db.vacuum().unwrap();
+        assert_eq!(
+            db.list_transactions(&TransactionFilter::default()).unwrap(),
+            before
+        );
+        assert_eq!(db.record_history(id, 0, None).unwrap(), history);
+        // And it keeps growing from where it was.
+        let b = match db.resolve_record_id(id).unwrap() {
+            Some(RecordRef::Node(rid)) => rid,
+            other => panic!("unexpected {other:?}"),
+        };
+        db.delete_node(b).unwrap();
+        assert_eq!(history_kinds(&mut db, id)[0], "node_deleted");
+        assert_eq!(
+            db.list_transactions(&TransactionFilter::default())
+                .unwrap()
+                .len(),
+            before.len() + 1
+        );
+    }
+
+    #[test]
+    fn vacuum_file_keeps_the_history() {
+        let (mut db, path) = user_db();
+        let a = add_user(&mut db, "a");
+        let id = db.node_record_id(a).unwrap();
+        db.patch_node_properties(a, props(&[("id", json!("b"))]))
+            .unwrap();
+        let history = db.record_history(id, 0, None).unwrap();
+        db.flush().unwrap();
+        drop(db);
+
+        Database::vacuum_file(&path).unwrap();
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.record_history(id, 0, None).unwrap(), history);
+        assert!(db.verify().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failing_cypher_query_leaves_no_writes_and_no_history() {
+        let (mut db, _) = user_db();
+        let before = db.list_transactions(&TransactionFilter::default()).unwrap();
+        let result = db.op_atomic(|db| {
+            crate::cypher::execute_cypher_query(db, "CREATE (:User {id: 'x'})")?;
+            Err::<(), _>(GraphError::InvalidCommand("boom".to_string()))
+        });
+        assert!(result.is_err());
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 0);
+        assert_eq!(
+            db.list_transactions(&TransactionFilter::default()).unwrap(),
+            before
+        );
+
+        // Inside a transaction, only the failing call is undone.
+        db.begin_transaction().unwrap();
+        add_user(&mut db, "a");
+        let failed = db.op_atomic(|db| {
+            crate::cypher::execute_cypher_query(db, "CREATE (:User {id: 'y'})")?;
+            Err::<(), _>(GraphError::InvalidCommand("boom".to_string()))
+        });
+        assert!(failed.is_err());
+        db.commit_transaction().unwrap();
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 1);
+        assert_eq!(kinds(&last_tx(&mut db).1), vec!["node_created"]);
+    }
+
+    #[test]
+    fn an_upgraded_file_starts_with_an_empty_history() {
+        let (mut db, path) = user_db();
+        add_user(&mut db, "a");
+        db.flush().unwrap();
+        drop(db);
+        downgrade_to_v10(&path);
+        assert!(Database::upgrade_file(&path).unwrap());
+
+        let mut db = Database::open(&path).unwrap();
+        assert!(db
+            .list_transactions(&TransactionFilter::default())
+            .unwrap()
+            .is_empty());
+        let b = add_user(&mut db, "b");
+        let id = db.node_record_id(b).unwrap();
+        assert_eq!(history_kinds(&mut db, id), vec!["node_created"]);
     }
 }

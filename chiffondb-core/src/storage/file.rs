@@ -93,6 +93,8 @@ pub const MAGIC: &[u8; 8] = b"CHIFFON\0";
 /// table directory at 80..88, and a `record_id` in the reserved bytes of node/edge records. Every
 /// v11 change only fills bytes that v10 leaves zeroed, so a v10 file is upgraded in place
 /// (`Database::upgrade_file`) instead of being rejected outright: `open` reports `NeedsUpgrade`.
+/// Step 3 of the change history adds the change log and the transaction table (88..120), still
+/// within v11 (develop-only v11 files written before it read those bytes as empty).
 pub const VERSION: u32 = 11;
 
 /// The one older version `Database::upgrade_file` converts from.
@@ -152,6 +154,19 @@ pub struct FileHeader {
     pub record_id_dir_root: u32,
     /// Mapped length of the record-id table directory, 84..88.
     pub record_id_dir_len: u32,
+    /// Change-log page directory root (`NO_DIR_ROOT` = none yet), 88..92.
+    pub log_dir_root: u32,
+    /// Mapped length of the change-log page directory, 92..96.
+    pub log_dir_len: u32,
+    /// Bytes used in the change log, 96..104. Reverts on rollback, which drops the entries of
+    /// a rolled-back transaction together with their pages.
+    pub log_len: u64,
+    /// Transaction table page directory root (`NO_DIR_ROOT` = none yet), 104..108.
+    pub tx_dir_root: u32,
+    /// Mapped length of the transaction table page directory, 108..112.
+    pub tx_dir_len: u32,
+    /// Number of committed transactions in the history (= the last sequence number), 112..120.
+    pub tx_count: u64,
 }
 
 /// Header sentinel for "no page-directory root yet" (matches `PageDirectory::root`'s UNMAPPED).
@@ -160,6 +175,14 @@ pub const NO_DIR_ROOT: u32 = 0xFFFF_FFFF;
 /// Header sentinel for "property free-page list is empty" (A-2). A real logical property page id
 /// can never be `0xFFFF_FFFF` (that would need a ~16 TB file), so it's an unambiguous "no head".
 pub const NO_FREE_PAGE: u32 = 0xFFFF_FFFF;
+
+/// The page directories rooted in the header that are not topology or property pages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuxDir {
+    RecordIds,
+    ChangeLog,
+    TxTable,
+}
 
 /// Selects which topology page directory (node or edge) a page-directory operation targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,6 +219,12 @@ impl FileHeader {
             next_record_id: 1,
             record_id_dir_root: NO_DIR_ROOT,
             record_id_dir_len: 0,
+            log_dir_root: NO_DIR_ROOT,
+            log_dir_len: 0,
+            log_len: 0,
+            tx_dir_root: NO_DIR_ROOT,
+            tx_dir_len: 0,
+            tx_count: 0,
         }
     }
 
@@ -221,6 +250,12 @@ impl FileHeader {
         buf[76..80].copy_from_slice(&self.property_free_list_head.to_le_bytes());
         buf[80..84].copy_from_slice(&self.record_id_dir_root.to_le_bytes());
         buf[84..88].copy_from_slice(&self.record_id_dir_len.to_le_bytes());
+        buf[88..92].copy_from_slice(&self.log_dir_root.to_le_bytes());
+        buf[92..96].copy_from_slice(&self.log_dir_len.to_le_bytes());
+        buf[96..104].copy_from_slice(&self.log_len.to_le_bytes());
+        buf[104..108].copy_from_slice(&self.tx_dir_root.to_le_bytes());
+        buf[108..112].copy_from_slice(&self.tx_dir_len.to_le_bytes());
+        buf[112..120].copy_from_slice(&self.tx_count.to_le_bytes());
         buf
     }
 
@@ -279,6 +314,35 @@ impl FileHeader {
             len.copy_from_slice(&buf[84..88]);
             (u32::from_le_bytes(root), u32::from_le_bytes(len))
         };
+        let u32_at = |at: usize| {
+            let mut word = [0u8; 4];
+            word.copy_from_slice(&buf[at..at + 4]);
+            u32::from_le_bytes(word)
+        };
+        let u64_at = |at: usize| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&buf[at..at + 8]);
+            u64::from_le_bytes(word)
+        };
+        // Page 0 is the header, so a zero root can only mean "none": v10 files and v11 files
+        // written before the change log existed leave these bytes zeroed.
+        let dir_root = |at: usize| match u32_at(at) {
+            0 => NO_DIR_ROOT,
+            root => root,
+        };
+        let (log_dir_root, log_dir_len, log_len, tx_dir_root, tx_dir_len, tx_count) =
+            if version == UPGRADABLE_VERSION {
+                (NO_DIR_ROOT, 0, 0, NO_DIR_ROOT, 0, 0)
+            } else {
+                (
+                    dir_root(88),
+                    u32_at(92),
+                    u64_at(96),
+                    dir_root(104),
+                    u32_at(108),
+                    u64_at(112),
+                )
+            };
         Ok(Self {
             version,
             label_index_root,
@@ -298,6 +362,12 @@ impl FileHeader {
             next_record_id,
             record_id_dir_root,
             record_id_dir_len,
+            log_dir_root,
+            log_dir_len,
+            log_len,
+            tx_dir_root,
+            tx_dir_len,
+            tx_count,
         })
     }
 }
@@ -668,40 +738,80 @@ impl DatabaseFile {
     // stable while their physical pages may be interleaved with topology pages on the append
     // tail (design §3.4: property RID logicalization).
 
-    // ---- Record-id table page directory ----
+    // ---- Auxiliary page directories (record-id table, change log, transaction table) ----
 
-    fn record_id_dir(&self) -> PageDirectory {
-        if self.header.record_id_dir_root == NO_DIR_ROOT {
-            PageDirectory::new()
-        } else {
-            PageDirectory::with_root(
+    fn aux_dir_meta(&self, which: AuxDir) -> (u32, u32) {
+        match which {
+            AuxDir::RecordIds => (
                 self.header.record_id_dir_root,
-                self.header.record_id_dir_len as usize,
-            )
+                self.header.record_id_dir_len,
+            ),
+            AuxDir::ChangeLog => (self.header.log_dir_root, self.header.log_dir_len),
+            AuxDir::TxTable => (self.header.tx_dir_root, self.header.tx_dir_len),
         }
     }
 
-    /// Number of mapped logical record-id table pages.
-    pub fn record_id_page_count(&self) -> usize {
-        self.header.record_id_dir_len as usize
+    fn aux_dir(&self, which: AuxDir) -> PageDirectory {
+        match self.aux_dir_meta(which) {
+            (NO_DIR_ROOT, _) => PageDirectory::new(),
+            (root, len) => PageDirectory::with_root(root, len as usize),
+        }
     }
 
-    /// Resolves a logical record-id table page to its physical page id.
-    pub fn resolve_record_id_page(&mut self, logical: usize) -> Result<u32, GraphError> {
-        let dir = self.record_id_dir();
+    /// Number of mapped logical pages of an auxiliary directory.
+    pub fn aux_page_count(&self, which: AuxDir) -> usize {
+        self.aux_dir_meta(which).1 as usize
+    }
+
+    /// Resolves a logical page of an auxiliary directory to its physical page id.
+    pub fn resolve_aux_page(&mut self, which: AuxDir, logical: usize) -> Result<u32, GraphError> {
+        let dir = self.aux_dir(which);
         dir.resolve(self, logical)?
             .ok_or(GraphError::StorageCorrupted(logical as u32))
     }
 
-    /// Appends a record-id table page initialized with `data`, returning its logical number.
-    pub fn append_record_id_page(&mut self, data: &[u8; PAGE_SIZE]) -> Result<usize, GraphError> {
+    /// Appends a page initialized with `data` to an auxiliary directory, returning its logical
+    /// number.
+    pub fn append_aux_page(
+        &mut self,
+        which: AuxDir,
+        data: &[u8; PAGE_SIZE],
+    ) -> Result<usize, GraphError> {
         let physical = self.append_page(data)?;
-        let mut dir = self.record_id_dir();
+        let mut dir = self.aux_dir(which);
         let logical = dir.push(self, physical)?;
-        self.header.record_id_dir_root = dir.root();
-        self.header.record_id_dir_len = dir.len() as u32;
+        let (root, len) = (dir.root(), dir.len() as u32);
+        match which {
+            AuxDir::RecordIds => {
+                self.header.record_id_dir_root = root;
+                self.header.record_id_dir_len = len;
+            }
+            AuxDir::ChangeLog => {
+                self.header.log_dir_root = root;
+                self.header.log_dir_len = len;
+            }
+            AuxDir::TxTable => {
+                self.header.tx_dir_root = root;
+                self.header.tx_dir_len = len;
+            }
+        }
         self.write_header()?;
         Ok(logical)
+    }
+
+    /// Number of mapped logical record-id table pages.
+    pub fn record_id_page_count(&self) -> usize {
+        self.aux_page_count(AuxDir::RecordIds)
+    }
+
+    /// Resolves a logical record-id table page to its physical page id.
+    pub fn resolve_record_id_page(&mut self, logical: usize) -> Result<u32, GraphError> {
+        self.resolve_aux_page(AuxDir::RecordIds, logical)
+    }
+
+    /// Appends a record-id table page initialized with `data`, returning its logical number.
+    pub fn append_record_id_page(&mut self, data: &[u8; PAGE_SIZE]) -> Result<usize, GraphError> {
+        self.append_aux_page(AuxDir::RecordIds, data)
     }
 
     /// Builds a `PageDirectory` view over the property directory from the header metadata.
@@ -1402,19 +1512,19 @@ mod tests {
         }
     }
 
-    /// Everything past the last field (88..) is reserved: `serialize` must leave it zeroed, and
+    /// Everything past the last field (120..) is reserved: `serialize` must leave it zeroed, and
     /// `deserialize` must ignore whatever sits there so stray bytes can never leak into a field.
     #[test]
     fn header_reserved_range_is_zeroed_and_ignored_on_read() {
         let header = FileHeader::new();
         let buf = header.serialize();
         assert!(
-            buf[88..].iter().all(|&b| b == 0),
-            "serialize must leave the reserved 88.. range zeroed"
+            buf[120..].iter().all(|&b| b == 0),
+            "serialize must leave the reserved 120.. range zeroed"
         );
 
         let mut tampered = header.serialize();
-        for b in &mut tampered[88..] {
+        for b in &mut tampered[120..] {
             *b = 0xAB;
         }
         let restored = FileHeader::deserialize(&tampered).unwrap();
@@ -1431,6 +1541,12 @@ mod tests {
         header.next_record_id = 0x0102_0304_0506_0708;
         header.record_id_dir_root = 12;
         header.record_id_dir_len = 3;
+        header.log_dir_root = 14;
+        header.log_dir_len = 2;
+        header.log_len = 0x1122_3344_5566;
+        header.tx_dir_root = 15;
+        header.tx_dir_len = 1;
+        header.tx_count = 0x7788;
         assert_eq!(
             FileHeader::deserialize(&header.serialize()).unwrap(),
             header
@@ -1453,6 +1569,16 @@ mod tests {
         assert_eq!(header.next_record_id, 1);
         assert_eq!(header.record_id_dir_root, NO_DIR_ROOT);
         assert_eq!(header.record_id_dir_len, 0);
+        assert_eq!(header.log_dir_root, NO_DIR_ROOT);
+        assert_eq!(header.tx_dir_root, NO_DIR_ROOT);
+    }
+
+    #[test]
+    fn zeroed_history_fields_read_as_empty() {
+        let mut buf = FileHeader::new().serialize();
+        buf[88..120].fill(0);
+        let header = FileHeader::deserialize(&buf).unwrap();
+        assert_eq!(header, FileHeader::new());
     }
 
     #[test]

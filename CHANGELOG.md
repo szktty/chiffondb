@@ -19,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   database on every write (`record_times`; UniFFI returns JSON).
 - `Database::upgrade_file` (UniFFI: `upgrade_file`) converts a file of the previous format (v10)
   in place. Records that predate it get ids, and their times read as unknown.
+- Change history. Every committed write call (outside a transaction) or transaction that changes
+  something is recorded: created and deleted records with all their properties, changed
+  properties (before and after), added and removed labels, dynamic label registrations, and
+  schema changes, including the values a field removal drops and the values a type change
+  converts. `begin_transaction_with` attaches annotations to a transaction. Read it back with
+  `record_history` (one record, newest first), `list_transactions` (paging, time window,
+  annotation filter) and `transaction_changes`; UniFFI returns JSON. Rolled-back transactions
+  leave no history, and `vacuum` keeps it. An import roughly doubles the file size.
 
 - Schema type and property names accept Unicode identifiers (`node 人物 { 名前: String }`), and
   any other name can be written between backticks (`` `first name` ``), as in Cypher.
@@ -40,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   applied call or transaction behind. Writes made through `DatabaseFile` directly must now be
   committed (`commit_wal`) or flushed, or they are discarded on the next open. A WAL left by an
   older version is still replayed in full.
+- A failing `execute_cypher` query is rolled back as a whole; previously the writes made before
+  the failure stayed.
 - `Database` has `begin_transaction` / `commit_transaction` / `rollback_transaction`;
   `Connection`'s transactions use them. `flush` and `vacuum` fail while a transaction is open.
 - Removing a field from the schema now drops its stored values from that type's records.

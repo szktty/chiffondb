@@ -123,7 +123,7 @@ fn unparse_fields(fields: &[FieldDef], indent: usize) -> String {
         .collect()
 }
 
-fn unparse_type_expr(t: &TypeExpr) -> String {
+pub(crate) fn unparse_type_expr(t: &TypeExpr) -> String {
     match t {
         TypeExpr::Int => "Int".to_string(),
         TypeExpr::Float => "Float".to_string(),
