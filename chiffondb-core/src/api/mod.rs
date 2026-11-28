@@ -41,6 +41,14 @@ fn record_times_to_json(times: Option<RecordTimes>) -> Result<String, String> {
     serde_json::to_string(&value).map_err(|e| e.to_string())
 }
 
+fn transaction_to_json(info: &crate::db::TransactionInfo) -> Value {
+    serde_json::json!({
+        "seq": info.seq,
+        "committed_at": info.committed_at,
+        "annotations": info.annotations,
+    })
+}
+
 pub struct NodeResult {
     pub properties: String, // JSON
 }
@@ -441,9 +449,10 @@ impl Connection {
 
     /// Executes a Cypher query and returns the result as JSON.
     pub fn execute_cypher(&mut self, query: String) -> Result<String, String> {
-        // One query is one unit of work: a crash replays all of its writes or none.
+        // One query is one unit of work: a crash replays all of its writes or none, and a
+        // failing query leaves none behind.
         self.db_mut()?
-            .op(|db| crate::cypher::execute_cypher_query(db, &query))
+            .op_atomic(|db| crate::cypher::execute_cypher_query(db, &query))
             .map_err(|e| e.to_string())
             .and_then(|r| r.to_json_string().map_err(|e| e.to_string()))
     }
@@ -810,6 +819,98 @@ impl Connection {
             return Err("transaction already in progress".to_string());
         }
         db.begin_transaction().map_err(|e| e.to_string())
+    }
+
+    /// Begins a transaction carrying annotations, a JSON object of string values (e.g.
+    /// `{"op": "delete node", "source": "ui"}`) that its change-history entry keeps.
+    pub fn begin_transaction_with(&mut self, annotations_json: String) -> Result<(), String> {
+        let annotations: crate::db::Annotations =
+            serde_json::from_str(&annotations_json).map_err(|e| e.to_string())?;
+        let db = self.db_mut()?;
+        if db.in_transaction() {
+            return Err("transaction already in progress".to_string());
+        }
+        db.begin_transaction_with(annotations)
+            .map_err(|e| e.to_string())
+    }
+
+    // ---- Change history ----
+
+    /// Committed changes of record `id`, newest first, as a JSON array of
+    /// `{"seq", "committed_at", "annotations", "change"}`. At most `limit` (0 = all), and only
+    /// from transactions before `before_seq` when given.
+    pub fn record_history(
+        &mut self,
+        id: u64,
+        limit: u32,
+        before_seq: Option<u64>,
+    ) -> Result<String, String> {
+        let changes = self
+            .db_mut()?
+            .record_history(id, limit as usize, before_seq)
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<serde_json::Value> = changes
+            .into_iter()
+            .map(|c| {
+                let mut row = transaction_to_json(&c.transaction);
+                if let Some(map) = row.as_object_mut() {
+                    map.insert("change".to_string(), c.change);
+                }
+                row
+            })
+            .collect();
+        serde_json::to_string(&rows).map_err(|e| e.to_string())
+    }
+
+    /// Committed transactions, newest first, as a JSON array of
+    /// `{"seq", "committed_at", "annotations"}`. `limit` 0 = all; `since_ms` is inclusive and
+    /// `until_ms` exclusive; `annotation_filter_json` is a JSON object every returned
+    /// transaction's annotations must contain.
+    pub fn list_transactions(
+        &mut self,
+        limit: u32,
+        before_seq: Option<u64>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        annotation_filter_json: Option<String>,
+    ) -> Result<String, String> {
+        let annotations = match annotation_filter_json {
+            Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string())?,
+            None => crate::db::Annotations::new(),
+        };
+        let filter = crate::db::TransactionFilter {
+            limit: limit as usize,
+            before_seq,
+            since_ms,
+            until_ms,
+            annotations,
+        };
+        let txs = self
+            .db_mut()?
+            .list_transactions(&filter)
+            .map_err(|e| e.to_string())?;
+        let rows: Vec<serde_json::Value> = txs.iter().map(transaction_to_json).collect();
+        serde_json::to_string(&rows).map_err(|e| e.to_string())
+    }
+
+    /// Every change of transaction `seq`, as `{"seq", "committed_at", "annotations",
+    /// "changes": [...]}`, or `null` if there is no such committed transaction.
+    pub fn transaction_changes(&mut self, seq: u64) -> Result<String, String> {
+        let found = self
+            .db_mut()?
+            .transaction_changes(seq)
+            .map_err(|e| e.to_string())?;
+        let json = match found {
+            None => serde_json::Value::Null,
+            Some((info, changes)) => {
+                let mut row = transaction_to_json(&info);
+                if let Some(map) = row.as_object_mut() {
+                    map.insert("changes".to_string(), serde_json::Value::Array(changes));
+                }
+                row
+            }
+        };
+        serde_json::to_string(&json).map_err(|e| e.to_string())
     }
 
     /// Commits the current transaction, flushing all writes to disk.
@@ -1867,5 +1968,39 @@ edge KNOWS {
         let labels: Vec<String> = serde_json::from_str(&labels_json).expect("parse labels");
         assert!(labels.contains(&"FOLLOWS".to_string()));
         assert!(labels.contains(&"BLOCKS".to_string()));
+    }
+
+    #[test]
+    fn change_history_json() {
+        let mut conn = make_connection();
+        conn.begin_transaction_with(r#"{"op": "add person", "source": "ui"}"#.to_string())
+            .unwrap();
+        let rid = conn
+            .insert_node("Person".to_string(), r#"{"id": "u1"}"#.to_string())
+            .unwrap();
+        conn.commit_transaction().unwrap();
+        let id = conn.node_id(rid).unwrap();
+
+        let history: serde_json::Value =
+            serde_json::from_str(&conn.record_history(id, 0, None).unwrap()).unwrap();
+        assert_eq!(history[0]["annotations"]["op"], "add person");
+        assert_eq!(history[0]["change"]["kind"], "node_created");
+        assert_eq!(history[0]["change"]["props"]["id"], "u1");
+        let seq = history[0]["seq"].as_u64().unwrap();
+
+        let txs: serde_json::Value = serde_json::from_str(
+            &conn
+                .list_transactions(0, None, None, None, Some(r#"{"source": "ui"}"#.to_string()))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(txs.as_array().map(Vec::len), Some(1));
+        assert_eq!(txs[0]["seq"].as_u64(), Some(seq));
+
+        let tx: serde_json::Value =
+            serde_json::from_str(&conn.transaction_changes(seq).unwrap()).unwrap();
+        assert_eq!(tx["changes"][0]["id"].as_u64(), Some(id));
+        assert_eq!(conn.transaction_changes(seq + 100).unwrap(), "null");
+        assert!(conn.begin_transaction_with("[1]".to_string()).is_err());
     }
 }

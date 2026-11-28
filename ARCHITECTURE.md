@@ -27,6 +27,8 @@ segment layout, which capped a database at ~2000 nodes; see the version history 
 | Property index | `(type, property) value → {node RecordId}` (tier 2/3) | Hash-bucket page chains | `property_index_root` |
 | Schema | Schema DSL + type-id assignments | Page chain | `schema_root` |
 | Record-id table | stable record id → current `RecordId` + system times | Fixed 32-byte entries | record-id directory |
+| Change log | change-history entries (append-only stream) | Variable-length entries, may span pages | change-log directory |
+| Transaction table | sequence number → start of its entries + commit time | Fixed 16-byte entries | transaction-table directory |
 
 Embedding vectors (a "vector" kind) are reserved for future work; there is no vector write path yet.
 
@@ -60,7 +62,13 @@ converted in place with `Database::upgrade_file` (see the version history).
 | 76 | property_free_list_head | 4 | Head of the property free-page list (`0xFFFFFFFF` = empty) |
 | 80 | record_id_dir_root | 4 | Root of the record-id table directory (`0xFFFFFFFF` = none) |
 | 84 | record_id_dir_len | 4 | Mapped length of the record-id table directory |
-| 88.. | *(reserved)* | remainder | Zero-filled |
+| 88 | log_dir_root | 4 | Root of the change-log directory (`0xFFFFFFFF` or 0 = none) |
+| 92 | log_dir_len | 4 | Mapped length of the change-log directory |
+| 96 | log_len | 8 | Bytes used in the change log (u64) |
+| 104 | tx_dir_root | 4 | Root of the transaction-table directory (`0xFFFFFFFF` or 0 = none) |
+| 108 | tx_dir_len | 4 | Mapped length of the transaction-table directory |
+| 112 | tx_count | 8 | Committed transactions in the history = last sequence number (u64) |
+| 120.. | *(reserved)* | remainder | Zero-filled |
 
 The header is the single in-memory source of truth for all directory/index roots and page counts.
 It is updated **through the WAL** like any other page, and reverts in full on rollback (so the
@@ -78,7 +86,7 @@ whole header is treated as transaction state and moves in lockstep with the data
 | 8 | Tier-2 index hash changed from `DefaultHasher` (not stable across Rust releases) to a fixed FNV-1a, invalidating persisted index entries. |
 | 9 | Added per-kind free-slot search hints (offsets 64..76), making insertion amortized O(1). |
 | 10 | Property space reclaim (A-2): property free-page list head at offset 76; slotted-page header grows a `live_count` field and gains slot tombstones — old v9 property pages are rejected. |
-| 11 | Stable record ids: `next_record_id` (24..32), record-id table directory (80..88), and `record_id` in the reserved bytes of node/edge records. Only v10-zeroed bytes are used, so `Database::upgrade_file` converts a v10 file in place (ids assigned, times unknown); `open` reports `NeedsUpgrade` for v10. |
+| 11 | Stable record ids: `next_record_id` (24..32), record-id table directory (80..88), `record_id` in the reserved bytes of node/edge records, and the change log / transaction table (88..120). Only v10-zeroed bytes are used, so `Database::upgrade_file` converts a v10 file in place (ids assigned, times unknown); `open` reports `NeedsUpgrade` for v10. |
 
 ---
 
@@ -156,7 +164,7 @@ id (an undo); the id must have been assigned, name the same kind of record, and 
 
 The **record-id table** is an array indexed by id (ids are dense), paged through its own page
 directory. Each 32-byte entry holds the current `RecordId` (or "deleted"), the kind, the record's
-`created_at` / `updated_at` (UTC ms; 0 = unknown), and a link reserved for the change history.
+`created_at` / `updated_at` (UTC ms; 0 = unknown), and the link to its latest change-history entry.
 Entries of deleted records stay, so their ids and times remain known. Times are system values the
 caller cannot write: creation sets both, and property or label changes advance `updated_at`
 (adding an edge does not touch its end nodes; schema operations such as a field rename or type
@@ -165,6 +173,42 @@ change do not touch records). The clock is replaceable (`Database::set_clock`) f
 ever created (by design); its pages are not reclaimed. Ids assigned inside a rolled-back
 transaction are assigned again (the header reverts as a whole). Source:
 `chiffondb-core/src/storage/record_ids.rs`.
+
+### Change history
+
+Every committed unit of work that changes something becomes a **history transaction**: one public
+write call outside an explicit transaction, or one explicit transaction
+(`begin_transaction_with(annotations)` attaches string annotations, e.g. the user operation). A
+rolled-back transaction, or a crash before the commit, leaves no history, because the log, the
+transaction table and the header revert with the WAL.
+
+- The **change log** is an append-only byte stream over its own page directory. An entry is
+  `[len u32][seq u64][record_id u64][prev u64][body]`; the body is a JSON object encoded like a
+  property value. Each history transaction's entries are contiguous and start with a `tx_begin`
+  entry carrying its annotations.
+- The **transaction table** is indexed by `seq - 1`: the position of the `tx_begin` entry and the
+  commit time (UTC ms). Paging and time windows read it backwards.
+- **Per-record chains**: a record's entries are linked backwards through `prev`, and the
+  record-id table's `last_change` is the head (links are `position + 1`; 0 = none). Reading a
+  record's history costs O(its changes). Entries name records by stable id only, so `vacuum`
+  copies the log and the table verbatim.
+
+Change kinds (`kind`): `node_created` / `edge_created` / `node_deleted` / `edge_deleted` (`id`,
+`type`, `labels` = additional labels, `props`; edges also `src` / `dst` stable ids),
+`property_changed` (`id`, `name`, `before` / `after`, a missing side meaning the property did not
+exist), `label_added` / `label_removed` (`id`, `label`), `label_registered` (a dynamically
+registered label name), `schema_changed` (schema text `before` / `after`), `field_renamed`, and
+`field_type_changed`. Record changes are found by diffing each touched record's state before and
+after the write call, comparing declared fields only, so leftover values of removed fields never
+appear. Deleting a node records its cascaded edges first. Schema operations also record what the
+schema text cannot restore: the values a field removal drops, and each value a type change
+converts (C5 of the design). Creating a record stores all its properties, so an import roughly
+doubles the file (measured: 2000 nodes with five short fields, 0.40 MB → 0.84 MB after flush;
+WAL +64%, insert time +55%).
+
+Old history is not folded yet; the plan is to fold it only on `vacuum` (C4). Source:
+`chiffondb-core/src/storage/history.rs` (layout) and `chiffondb-core/src/db/history.rs` (what is
+recorded and the queries `record_history` / `list_transactions` / `transaction_changes`).
 
 ### Adjacency lists (topology traversal)
 
@@ -297,7 +341,9 @@ open the same file fails. There is no shared multi-reader access.
 > Commit entries are not fsynced on their own: an auto-committed call is atomic but its durability
 > is best effort until the next checkpoint (`flush`, `commit_transaction`, `close`). A checkpoint
 > commits and syncs the WAL before writing the main file, so a crash mid-checkpoint redoes it.
-> Errors do not undo the writes a call made before failing (they commit with the call). Code that
+> Errors do not undo the writes a call made before failing (they commit with the call, and so does
+> their change history), except that a failing `execute_cypher` query is rolled back as a whole
+> (`Database::op_atomic`). Code that
 > writes through `DatabaseFile` directly must `commit_wal()` or `flush()`; uncommitted writes are
 > discarded on the next open. Format-2 entries use a seeded checksum that never matches the
 > format-1 one, so an older ChiffonDB sees a format-2 WAL as empty instead of misapplying it; a

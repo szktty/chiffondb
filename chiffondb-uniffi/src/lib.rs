@@ -390,6 +390,48 @@ impl Connection {
         self.with(|c| c.rollback_transaction())
     }
 
+    /// Starts a transaction carrying annotations: a JSON object of string values (e.g.
+    /// `{"op": "delete node", "source": "ui"}`) kept by its change-history entry.
+    pub fn begin_transaction_with(&self, annotations_json: String) -> Result<()> {
+        self.with(|c| c.begin_transaction_with(annotations_json))
+    }
+
+    /// Committed changes of the record with stable id `id`, newest first, as a JSON array of
+    /// `{"seq", "committed_at", "annotations", "change"}`. At most `limit` (0 = all), and only
+    /// from transactions before `before_seq` when given.
+    pub fn record_history(&self, id: u64, limit: u32, before_seq: Option<u64>) -> Result<String> {
+        self.with(|c| c.record_history(id, limit, before_seq))
+    }
+
+    /// Committed transactions, newest first, as a JSON array of
+    /// `{"seq", "committed_at", "annotations"}`. `limit` 0 = all; `since_ms` is inclusive and
+    /// `until_ms` exclusive (UTC ms); `annotation_filter_json` is a JSON object that every
+    /// returned transaction's annotations must contain.
+    pub fn list_transactions(
+        &self,
+        limit: u32,
+        before_seq: Option<u64>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        annotation_filter_json: Option<String>,
+    ) -> Result<String> {
+        self.with(|c| {
+            c.list_transactions(
+                limit,
+                before_seq,
+                since_ms,
+                until_ms,
+                annotation_filter_json,
+            )
+        })
+    }
+
+    /// Every change of transaction `seq` in order, as `{"seq", "committed_at",
+    /// "annotations", "changes": [...]}`, or `null` if there is no such transaction.
+    pub fn transaction_changes(&self, seq: u64) -> Result<String> {
+        self.with(|c| c.transaction_changes(seq))
+    }
+
     /// Writes a consistent, self-contained copy of the database to `path` while
     /// the connection stays open.
     ///
@@ -640,5 +682,30 @@ mod tests {
         drop(c);
         assert!(!upgrade_file(path.to_string_lossy().into()).unwrap());
         Connection::open(path.to_string_lossy().into()).unwrap();
+    }
+
+    #[test]
+    fn change_history_is_queryable() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = new_db(dir.path());
+        c.begin_transaction_with(r#"{"op": "add"}"#.into()).unwrap();
+        let a = c
+            .insert_node("Person".into(), r#"{"name":"a"}"#.into())
+            .unwrap();
+        c.commit_transaction().unwrap();
+        let id = c.node_id(a).unwrap();
+
+        let history: serde_json::Value =
+            serde_json::from_str(&c.record_history(id, 10, None).unwrap()).unwrap();
+        assert_eq!(history[0]["change"]["kind"], "node_created");
+        assert_eq!(history[0]["annotations"]["op"], "add");
+        let seq = history[0]["seq"].as_u64().unwrap();
+
+        let txs: serde_json::Value =
+            serde_json::from_str(&c.list_transactions(1, None, None, None, None).unwrap()).unwrap();
+        assert_eq!(txs[0]["seq"].as_u64(), Some(seq));
+        let tx: serde_json::Value =
+            serde_json::from_str(&c.transaction_changes(seq).unwrap()).unwrap();
+        assert_eq!(tx["changes"][0]["id"].as_u64(), Some(id));
     }
 }

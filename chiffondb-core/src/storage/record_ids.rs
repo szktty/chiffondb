@@ -203,6 +203,13 @@ impl<'a> RecordIds<'a> {
         self.put(id, &entry)
     }
 
+    /// Points the record's history chain at a new latest entry (a `position + 1` link).
+    pub fn set_last_change(&mut self, id: u64, link: u64) -> Result<(), GraphError> {
+        let mut entry = self.require(id)?;
+        entry.last_change = link;
+        self.put(id, &entry)
+    }
+
     /// Returns the entry for `id`, or `None` if it was never assigned.
     pub fn get(&mut self, id: u64) -> Result<Option<RecordIdEntry>, GraphError> {
         if id == 0 || id >= self.next_id() {

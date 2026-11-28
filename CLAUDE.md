@@ -27,7 +27,8 @@ tombstoned (page-granular reclaim — a page returns to the list once fully empt
 is 11 (stable record ids; a v10 file is upgraded in place by `Database::upgrade_file`). See `ARCHITECTURE.md` for the format, the label/property/unique indexes, and the remaining
 known limitations (property space reclaim is page-granular, not intra-page compaction; schema-chain
 space is still not reclaimed). The WAL has commit boundaries: each public write call (or explicit
-transaction) is crash-atomic.
+transaction) is crash-atomic. Each such unit that changes something is recorded in the change
+history (`src/db/history.rs`); a new write path must note the records it changes there.
 
 ## Development rules
 
