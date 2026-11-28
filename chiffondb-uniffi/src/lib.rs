@@ -64,6 +64,14 @@ impl From<RecordId> for api::RecordId {
     }
 }
 
+/// A stable record id resolved to the live record it names.
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct ResolvedRecord {
+    /// `true` for an edge, `false` for a node.
+    pub is_edge: bool,
+    pub rid: RecordId,
+}
+
 /// An open database.
 ///
 /// UniFFI hands objects to the foreign side as `Arc<Self>` and therefore only
@@ -207,6 +215,64 @@ impl Connection {
     ) -> Result<RecordId> {
         self.with(|c| c.insert_node_with_dynamic_labels(type_name, labels, props_json))
             .map(|r| RecordId::from(r.rid))
+    }
+
+    /// Recreates a deleted node under its old stable record id `id` (an undo). The
+    /// id must name a deleted node. The node keeps its created time; its updated
+    /// time becomes now.
+    pub fn insert_node_with_id(
+        &self,
+        type_name: String,
+        props_json: String,
+        id: u64,
+    ) -> Result<RecordId> {
+        self.with(|c| c.insert_node_with_id(type_name, props_json, id))
+            .map(RecordId::from)
+    }
+
+    /// Recreates a deleted edge under its old stable record id `id`, like
+    /// `insert_node_with_id`.
+    pub fn insert_edge_with_id(
+        &self,
+        type_name: String,
+        from: RecordId,
+        to: RecordId,
+        props_json: String,
+        id: u64,
+    ) -> Result<RecordId> {
+        self.with(|c| c.insert_edge_with_id(type_name, from.into(), to.into(), props_json, id))
+            .map(RecordId::from)
+    }
+
+    /// Stable record id of a live node. Unlike a `RecordId`, it is never given
+    /// to another record, even after this one is deleted.
+    pub fn node_id(&self, rid: RecordId) -> Result<u64> {
+        self.with(|c| c.node_id(rid.into()))
+    }
+
+    /// Stable record id of a live edge. Nodes and edges share one id space.
+    pub fn edge_id(&self, rid: RecordId) -> Result<u64> {
+        self.with(|c| c.edge_id(rid.into()))
+    }
+
+    /// The live record a stable record id names; `None` when it is deleted or
+    /// was never assigned.
+    pub fn resolve_id(&self, id: u64) -> Result<Option<ResolvedRecord>> {
+        self.with(|c| c.resolve_id(id)).map(|r| {
+            r.map(|r| ResolvedRecord {
+                is_edge: r.is_edge,
+                rid: r.rid.into(),
+            })
+        })
+    }
+
+    /// System times of a record as a JSON string:
+    /// `{"created_at": ms|null, "updated_at": ms|null, "deleted": bool}` in UTC
+    /// milliseconds (`null` = unknown: the record predates the format that added
+    /// times), or `null` when the id was never assigned. Deleted records keep
+    /// their times.
+    pub fn record_times(&self, id: u64) -> Result<String> {
+        self.with(|c| c.record_times(id))
     }
 
     /// Inserts an edge of `type_name` between two nodes.
@@ -362,6 +428,16 @@ fn copy_synced(src: &Path, dst: &Path) -> io::Result<()> {
     copied
 }
 
+/// Upgrades a database file of the previous format version in place, so that
+/// `Connection::open` accepts it. Returns `false` when the file is already
+/// current. The file must not be open. `open` on an old file fails with a
+/// reason that names this function; take a copy first if older software must
+/// still read the original.
+#[uniffi::export]
+pub fn upgrade_file(path: String) -> Result<bool> {
+    Ok(api::Connection::upgrade_file(path)?)
+}
+
 /// Returns the ChiffonDB version this binding was built against.
 ///
 /// Used by the client as a cheap end-to-end check that the native library
@@ -500,5 +576,69 @@ mod tests {
         }
         writer.join().unwrap();
         assert_eq!(c.count_nodes(None).unwrap(), 200);
+    }
+
+    #[test]
+    fn stable_ids_survive_delete_and_recreate() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = new_db(dir.path());
+        let a = rid_of(&c, "a");
+        let b = rid_of(&c, "b");
+        let e = c.insert_edge("Knows".into(), a, b, "{}".into()).unwrap();
+        let (ia, ib, ie) = (
+            c.node_id(a).unwrap(),
+            c.node_id(b).unwrap(),
+            c.edge_id(e).unwrap(),
+        );
+        assert_eq!((ia, ib, ie), (1, 2, 3));
+
+        let nodes: serde_json::Value = serde_json::from_str(&c.list_nodes(None).unwrap()).unwrap();
+        let mut ids: Vec<u64> = nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_u64().unwrap())
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [ia, ib]);
+        let edges: serde_json::Value = serde_json::from_str(&c.list_edges(None).unwrap()).unwrap();
+        assert_eq!(edges[0]["id"], ie);
+        assert_eq!(edges[0]["src_id"], ia);
+        assert_eq!(edges[0]["dst_id"], ib);
+
+        c.delete_node(b).unwrap();
+        assert!(c.resolve_id(ib).unwrap().is_none());
+        let times: serde_json::Value = serde_json::from_str(&c.record_times(ib).unwrap()).unwrap();
+        assert_eq!(times["deleted"], true);
+        assert!(times["created_at"].as_i64().unwrap() > 0);
+
+        let b2 = c
+            .insert_node_with_id("Person".into(), r#"{"name":"b"}"#.into(), ib)
+            .unwrap();
+        let resolved = c.resolve_id(ib).unwrap().unwrap();
+        assert!(!resolved.is_edge);
+        assert_eq!((resolved.rid.page, resolved.rid.slot), (b2.page, b2.slot));
+        let e2 = c
+            .insert_edge_with_id("Knows".into(), a, b2, "{}".into(), ie)
+            .unwrap();
+        assert_eq!(c.edge_id(e2).unwrap(), ie);
+        assert!(c.resolve_id(ie).unwrap().unwrap().is_edge);
+
+        // A live id cannot be taken twice; a never-assigned id reads as null.
+        assert!(c
+            .insert_node_with_id("Person".into(), "{}".into(), ia)
+            .is_err());
+        assert_eq!(c.record_times(999).unwrap(), "null");
+    }
+
+    #[test]
+    fn upgrade_file_reports_a_current_file_as_current() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.chiffon");
+        let c = new_db(dir.path());
+        c.shutdown().unwrap();
+        drop(c);
+        assert!(!upgrade_file(path.to_string_lossy().into()).unwrap());
+        Connection::open(path.to_string_lossy().into()).unwrap();
     }
 }

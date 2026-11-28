@@ -89,7 +89,14 @@ pub const MAGIC: &[u8; 8] = b"CHIFFON\0";
 /// property free-page list head at offset 76..80 and grows the slotted-page header with a
 /// `live_count` field (page format change), so old v9 property pages are rejected. A mismatch is
 /// rejected by `FileHeader::deserialize` to avoid silently misreading an older layout.
-pub const VERSION: u32 = 10;
+/// v11 (change history, step 2) adds stable record ids: the next id at 24..32, the record-id
+/// table directory at 80..88, and a `record_id` in the reserved bytes of node/edge records. Every
+/// v11 change only fills bytes that v10 leaves zeroed, so a v10 file is upgraded in place
+/// (`Database::upgrade_file`) instead of being rejected outright: `open` reports `NeedsUpgrade`.
+pub const VERSION: u32 = 11;
+
+/// The one older version `Database::upgrade_file` converts from.
+pub const UPGRADABLE_VERSION: u32 = 10;
 
 /// Contents of the header page (Page 0).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +144,14 @@ pub struct FileHeader {
     /// deleted property space is reused instead of leaking. Header-truth, WAL-updated, reverts on
     /// rollback with the rest of the header — like the A-1 hints above.
     pub property_free_list_head: u32,
+    /// Next stable record id to assign (offset 24..32, v11). `0` reads as "nothing assigned yet";
+    /// ids start at 1. Reverts on rollback with the rest of the header, so ids assigned inside a
+    /// rolled-back transaction are assigned again (accepted: no committed record ever held them).
+    pub next_record_id: u64,
+    /// Root physical page of the record-id table directory (`NO_DIR_ROOT` = none yet), 80..84.
+    pub record_id_dir_root: u32,
+    /// Mapped length of the record-id table directory, 84..88.
+    pub record_id_dir_len: u32,
 }
 
 /// Header sentinel for "no page-directory root yet" (matches `PageDirectory::root`'s UNMAPPED).
@@ -178,6 +193,9 @@ impl FileHeader {
             edge_first_free_page: 0,
             property_first_free_page: 0,
             property_free_list_head: NO_FREE_PAGE,
+            next_record_id: 1,
+            record_id_dir_root: NO_DIR_ROOT,
+            record_id_dir_len: 0,
         }
     }
 
@@ -188,7 +206,7 @@ impl FileHeader {
         buf[12..16].copy_from_slice(&(PAGE_SIZE as u32).to_le_bytes());
         buf[16..20].copy_from_slice(&self.label_index_root.to_le_bytes());
         buf[20..24].copy_from_slice(&self.property_index_root.to_le_bytes());
-        // Offsets 24..32 are reserved (left zeroed).
+        buf[24..32].copy_from_slice(&self.next_record_id.to_le_bytes());
         buf[32..36].copy_from_slice(&self.schema_root.to_le_bytes());
         buf[36..40].copy_from_slice(&self.schema_version.to_le_bytes());
         buf[40..44].copy_from_slice(&self.node_page_count.to_le_bytes());
@@ -201,10 +219,22 @@ impl FileHeader {
         buf[68..72].copy_from_slice(&self.edge_first_free_page.to_le_bytes());
         buf[72..76].copy_from_slice(&self.property_first_free_page.to_le_bytes());
         buf[76..80].copy_from_slice(&self.property_free_list_head.to_le_bytes());
+        buf[80..84].copy_from_slice(&self.record_id_dir_root.to_le_bytes());
+        buf[84..88].copy_from_slice(&self.record_id_dir_len.to_le_bytes());
         buf
     }
 
     pub fn deserialize(buf: &[u8; PAGE_SIZE]) -> Result<Self, GraphError> {
+        Self::deserialize_with(buf, false)
+    }
+
+    /// Like `deserialize`, but with `accept_upgradable` a v10 header is read too (its v11 fields
+    /// are zero there and are filled with their fresh-database defaults). Only the upgrade path
+    /// passes `true`; the returned header keeps `version = 10` until the upgrade bumps it.
+    pub fn deserialize_with(
+        buf: &[u8; PAGE_SIZE],
+        accept_upgradable: bool,
+    ) -> Result<Self, GraphError> {
         if &buf[0..8] != MAGIC {
             return Err(GraphError::SchemaError("invalid magic number".to_string()));
         }
@@ -212,7 +242,10 @@ impl FileHeader {
         // Reject any version other than the current one. The on-disk format is not yet
         // stable (e.g. header offsets 40..48 changed meaning from "reserved" to topology
         // page counts), so an unrecognized version must error rather than be misread.
-        if version != VERSION {
+        if version == UPGRADABLE_VERSION && !accept_upgradable {
+            return Err(GraphError::NeedsUpgrade { found: version });
+        }
+        if version != VERSION && !(version == UPGRADABLE_VERSION && accept_upgradable) {
             return Err(GraphError::UnsupportedVersion {
                 found: version,
                 supported: VERSION,
@@ -220,7 +253,9 @@ impl FileHeader {
         }
         let label_index_root = u32::from_le_bytes(buf[16..20].try_into().unwrap());
         let property_index_root = u32::from_le_bytes(buf[20..24].try_into().unwrap());
-        // Offsets 24..32 are reserved (ignored on read).
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&buf[24..32]);
+        let next_record_id = u64::from_le_bytes(word).max(1);
         let schema_root = u32::from_le_bytes(buf[32..36].try_into().unwrap());
         let schema_version = u32::from_le_bytes(buf[36..40].try_into().unwrap());
         // node/edge page counts double as the topology directories' mapped lengths; 0 is valid
@@ -235,6 +270,15 @@ impl FileHeader {
         let edge_first_free_page = u32::from_le_bytes(buf[68..72].try_into().unwrap());
         let property_first_free_page = u32::from_le_bytes(buf[72..76].try_into().unwrap());
         let property_free_list_head = u32::from_le_bytes(buf[76..80].try_into().unwrap());
+        let (record_id_dir_root, record_id_dir_len) = if version == UPGRADABLE_VERSION {
+            (NO_DIR_ROOT, 0)
+        } else {
+            let mut root = [0u8; 4];
+            root.copy_from_slice(&buf[80..84]);
+            let mut len = [0u8; 4];
+            len.copy_from_slice(&buf[84..88]);
+            (u32::from_le_bytes(root), u32::from_le_bytes(len))
+        };
         Ok(Self {
             version,
             label_index_root,
@@ -251,6 +295,9 @@ impl FileHeader {
             edge_first_free_page,
             property_first_free_page,
             property_free_list_head,
+            next_record_id,
+            record_id_dir_root,
+            record_id_dir_len,
         })
     }
 }
@@ -482,8 +529,22 @@ impl DatabaseFile {
 
     /// Opens an existing DB file with the given options.
     pub fn open_with_options(path: &Path, opts: &OpenOptions) -> Result<Self, GraphError> {
+        Self::open_registered(path, opts, false)
+    }
+
+    /// Opens a file of the current version or of `UPGRADABLE_VERSION`, for the upgrade path only.
+    /// The header keeps the on-disk version; nothing else may use a file opened this way.
+    pub(crate) fn open_for_upgrade(path: &Path) -> Result<Self, GraphError> {
+        Self::open_registered(path, &OpenOptions::default(), true)
+    }
+
+    fn open_registered(
+        path: &Path,
+        opts: &OpenOptions,
+        accept_upgradable: bool,
+    ) -> Result<Self, GraphError> {
         register_path(path)?;
-        match Self::open_inner(path, opts) {
+        match Self::open_inner(path, opts, accept_upgradable) {
             Ok(db) => Ok(db),
             Err(e) => {
                 unregister_path(path);
@@ -492,7 +553,11 @@ impl DatabaseFile {
         }
     }
 
-    fn open_inner(path: &Path, opts: &OpenOptions) -> Result<Self, GraphError> {
+    fn open_inner(
+        path: &Path,
+        opts: &OpenOptions,
+        accept_upgradable: bool,
+    ) -> Result<Self, GraphError> {
         // Acquire an exclusive lock before reading, to prevent two processes from
         // opening the same file simultaneously.
         let lock = acquire_lock(path)?;
@@ -514,7 +579,7 @@ impl DatabaseFile {
         file.seek(SeekFrom::Start(0))?;
         let mut buf = [0u8; PAGE_SIZE];
         file.read_exact(&mut buf)?;
-        let header = FileHeader::deserialize(&buf)?;
+        let header = FileHeader::deserialize_with(&buf, accept_upgradable)?;
 
         let file_len = file.seek(SeekFrom::End(0))?;
         let logical_page_count = (file_len / PAGE_SIZE as u64) as u32;
@@ -602,6 +667,42 @@ impl DatabaseFile {
     // through a `PageDirectory` whose root/len live in the header. This keeps property RIDs
     // stable while their physical pages may be interleaved with topology pages on the append
     // tail (design §3.4: property RID logicalization).
+
+    // ---- Record-id table page directory ----
+
+    fn record_id_dir(&self) -> PageDirectory {
+        if self.header.record_id_dir_root == NO_DIR_ROOT {
+            PageDirectory::new()
+        } else {
+            PageDirectory::with_root(
+                self.header.record_id_dir_root,
+                self.header.record_id_dir_len as usize,
+            )
+        }
+    }
+
+    /// Number of mapped logical record-id table pages.
+    pub fn record_id_page_count(&self) -> usize {
+        self.header.record_id_dir_len as usize
+    }
+
+    /// Resolves a logical record-id table page to its physical page id.
+    pub fn resolve_record_id_page(&mut self, logical: usize) -> Result<u32, GraphError> {
+        let dir = self.record_id_dir();
+        dir.resolve(self, logical)?
+            .ok_or(GraphError::StorageCorrupted(logical as u32))
+    }
+
+    /// Appends a record-id table page initialized with `data`, returning its logical number.
+    pub fn append_record_id_page(&mut self, data: &[u8; PAGE_SIZE]) -> Result<usize, GraphError> {
+        let physical = self.append_page(data)?;
+        let mut dir = self.record_id_dir();
+        let logical = dir.push(self, physical)?;
+        self.header.record_id_dir_root = dir.root();
+        self.header.record_id_dir_len = dir.len() as u32;
+        self.write_header()?;
+        Ok(logical)
+    }
 
     /// Builds a `PageDirectory` view over the property directory from the header metadata.
     fn property_dir(&self) -> PageDirectory {
@@ -1301,21 +1402,19 @@ mod tests {
         }
     }
 
-    /// The v7 layout uses 16..20 for the label-index root and 20..24 for the property-index root,
-    /// reserving 24..32. `serialize` must leave 24..32 zeroed, and `deserialize` must ignore
-    /// whatever sits there so stray bytes can never leak into a real field.
+    /// Everything past the last field (88..) is reserved: `serialize` must leave it zeroed, and
+    /// `deserialize` must ignore whatever sits there so stray bytes can never leak into a field.
     #[test]
     fn header_reserved_range_is_zeroed_and_ignored_on_read() {
         let header = FileHeader::new();
         let buf = header.serialize();
         assert!(
-            buf[24..32].iter().all(|&b| b == 0),
-            "serialize must leave the reserved 24..32 range zeroed"
+            buf[88..].iter().all(|&b| b == 0),
+            "serialize must leave the reserved 88.. range zeroed"
         );
 
-        // Inject garbage into the reserved range; the round-tripped header must be unchanged.
         let mut tampered = header.serialize();
-        for b in &mut tampered[24..32] {
+        for b in &mut tampered[88..] {
             *b = 0xAB;
         }
         let restored = FileHeader::deserialize(&tampered).unwrap();
@@ -1323,6 +1422,37 @@ mod tests {
             header, restored,
             "deserialize must ignore the reserved range, not leak it into a field"
         );
+    }
+
+    #[test]
+    fn header_v11_fields_roundtrip() {
+        let mut header = FileHeader::new();
+        assert_eq!(header.next_record_id, 1);
+        header.next_record_id = 0x0102_0304_0506_0708;
+        header.record_id_dir_root = 12;
+        header.record_id_dir_len = 3;
+        assert_eq!(
+            FileHeader::deserialize(&header.serialize()).unwrap(),
+            header
+        );
+    }
+
+    #[test]
+    fn v10_header_needs_upgrade_and_reads_with_defaults_for_upgrade() {
+        let mut buf = FileHeader::new().serialize();
+        buf[8..12].copy_from_slice(&UPGRADABLE_VERSION.to_le_bytes());
+        // v10 leaves 24..32 and 80..88 zeroed.
+        buf[24..32].fill(0);
+        buf[80..88].fill(0);
+        assert!(matches!(
+            FileHeader::deserialize(&buf),
+            Err(GraphError::NeedsUpgrade { found: 10 })
+        ));
+        let header = FileHeader::deserialize_with(&buf, true).unwrap();
+        assert_eq!(header.version, UPGRADABLE_VERSION);
+        assert_eq!(header.next_record_id, 1);
+        assert_eq!(header.record_id_dir_root, NO_DIR_ROOT);
+        assert_eq!(header.record_id_dir_len, 0);
     }
 
     #[test]

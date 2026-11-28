@@ -7,6 +7,7 @@ pub mod page_directory;
 pub mod property;
 pub mod property_index;
 pub mod record;
+pub mod record_ids;
 pub mod topology;
 pub mod value;
 pub mod wal;

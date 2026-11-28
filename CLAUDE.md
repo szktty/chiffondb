@@ -24,7 +24,7 @@ gone (ceiling is now the u32 logical page space). Insertion is amortized O(1) vi
 free-slot hints in the header. Deleting/updating a node or edge now reclaims its property space
 (A-2): freed property pages go on an intrusive free-page list and are reused; freed slots are
 tombstoned (page-granular reclaim — a page returns to the list once fully empty). On-disk `VERSION`
-is 10. See `ARCHITECTURE.md` for the format, the label/property/unique indexes, and the remaining
+is 11 (stable record ids; a v10 file is upgraded in place by `Database::upgrade_file`). See `ARCHITECTURE.md` for the format, the label/property/unique indexes, and the remaining
 known limitations (property space reclaim is page-granular, not intra-page compaction; schema-chain
 space is still not reclaimed). The WAL has commit boundaries: each public write call (or explicit
 transaction) is crash-atomic.

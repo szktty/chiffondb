@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Stable record ids. Every node and edge has a `u64` id that, unlike its `RecordId`, is never
+  given to another record after it is deleted, and survives `vacuum`. `node_record_id` /
+  `edge_record_id` / `resolve_record_id` map between the two, and `insert_with_record_id`
+  recreates a deleted record under its old id (for undo). `list_nodes` / `list_edges` JSON carries
+  `id` (and `src_id` / `dst_id` for edges). UniFFI: `node_id`, `edge_id`, `resolve_id`,
+  `insert_node_with_id`, `insert_edge_with_id`.
+- System times: each record keeps its created and last-updated time (UTC milliseconds), set by the
+  database on every write (`record_times`; UniFFI returns JSON).
+- `Database::upgrade_file` (UniFFI: `upgrade_file`) converts a file of the previous format (v10)
+  in place. Records that predate it get ids, and their times read as unknown.
+
 - Schema type and property names accept Unicode identifiers (`node 人物 { 名前: String }`), and
   any other name can be written between backticks (`` `first name` ``), as in Cypher.
   `get_schema_text` quotes a name only when it needs it. Names are not Unicode-normalized.
@@ -21,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On-disk format `VERSION` 11. Opening a v10 file fails with `NeedsUpgrade` until it is
+  upgraded with `upgrade_file`; older versions are still rejected.
 - The WAL has commit boundaries (WAL format 2). Crash recovery replays only committed work: each
   public write call outside a transaction, one `execute_cypher` query, or a whole explicit
   transaction is applied completely or not at all. Previously a crash could leave a partially

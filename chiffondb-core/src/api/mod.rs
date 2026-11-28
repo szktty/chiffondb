@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 
-use crate::db::{Database, DatabaseGraphView, FieldTypeChange, OnConversionFailure};
+use crate::db::{
+    Database, DatabaseGraphView, FieldTypeChange, OnConversionFailure, RecordRef, RecordTimes,
+};
 use crate::pathfinding::{PathDirection, PathOptions};
 use crate::traversal::executor::execute;
 
@@ -11,6 +13,32 @@ use crate::traversal::executor::execute;
 pub struct RecordId {
     pub page: u32,
     pub slot: u16,
+}
+
+/// A stable record id resolved to the live record it names.
+pub struct ResolvedRecord {
+    /// `true` for an edge, `false` for a node.
+    pub is_edge: bool,
+    pub rid: RecordId,
+}
+
+fn to_api_rid(rid: crate::storage::page::RecordId) -> RecordId {
+    RecordId {
+        page: rid.page_id.0,
+        slot: rid.slot_id.0,
+    }
+}
+
+fn record_times_to_json(times: Option<RecordTimes>) -> Result<String, String> {
+    let value = match times {
+        None => Value::Null,
+        Some(t) => serde_json::json!({
+            "created_at": t.created_at,
+            "updated_at": t.updated_at,
+            "deleted": t.deleted,
+        }),
+    };
+    serde_json::to_string(&value).map_err(|e| e.to_string())
 }
 
 pub struct NodeResult {
@@ -131,6 +159,93 @@ impl Connection {
             .map_err(|e| e.to_string())
     }
 
+    /// Recreates a deleted node under its old stable record id (`id`). The id must name a
+    /// deleted node. The node keeps its created time; its updated time becomes now.
+    pub fn insert_node_with_id(
+        &mut self,
+        type_name: String,
+        props_json: String,
+        id: u64,
+    ) -> Result<RecordId, String> {
+        let props: HashMap<String, Value> =
+            serde_json::from_str(&props_json).map_err(|e| e.to_string())?;
+        self.db_mut()?
+            .insert_with_record_id(id, |db| db.insert_node_by_name(&type_name, props))
+            .map(|rid| to_api_rid(rid.0))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Recreates a deleted edge under its old stable record id (`id`), like
+    /// `insert_node_with_id`.
+    pub fn insert_edge_with_id(
+        &mut self,
+        type_name: String,
+        from: RecordId,
+        to: RecordId,
+        props_json: String,
+        id: u64,
+    ) -> Result<RecordId, String> {
+        let props: HashMap<String, Value> =
+            serde_json::from_str(&props_json).map_err(|e| e.to_string())?;
+        let from_rid = crate::storage::page::NodeRid::new(from.page, from.slot);
+        let to_rid = crate::storage::page::NodeRid::new(to.page, to.slot);
+        self.db_mut()?
+            .insert_with_record_id(id, |db| {
+                db.insert_edge_by_name(&type_name, from_rid, to_rid, props)
+            })
+            .map(|rid| to_api_rid(rid.0))
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stable record id of a live node. Unlike a `RecordId`, it is never reused.
+    pub fn node_id(&mut self, rid: RecordId) -> Result<u64, String> {
+        let rid = crate::storage::page::NodeRid::new(rid.page, rid.slot);
+        self.db_mut()?
+            .node_record_id(rid)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stable record id of a live edge.
+    pub fn edge_id(&mut self, rid: RecordId) -> Result<u64, String> {
+        let rid = crate::storage::page::EdgeRid::new(rid.page, rid.slot);
+        self.db_mut()?
+            .edge_record_id(rid)
+            .map_err(|e| e.to_string())
+    }
+
+    /// The live record a stable record id names; `None` if it is deleted or unknown.
+    pub fn resolve_id(&mut self, id: u64) -> Result<Option<ResolvedRecord>, String> {
+        let resolved = self
+            .db_mut()?
+            .resolve_record_id(id)
+            .map_err(|e| e.to_string())?;
+        Ok(resolved.map(|r| match r {
+            RecordRef::Node(rid) => ResolvedRecord {
+                is_edge: false,
+                rid: to_api_rid(rid.0),
+            },
+            RecordRef::Edge(rid) => ResolvedRecord {
+                is_edge: true,
+                rid: to_api_rid(rid.0),
+            },
+        }))
+    }
+
+    /// System times of a record as JSON:
+    /// `{"created_at": ms|null, "updated_at": ms|null, "deleted": bool}` (UTC milliseconds;
+    /// `null` = unknown, for records older than the format that added times), or `null` when
+    /// the id was never assigned.
+    pub fn record_times(&mut self, id: u64) -> Result<String, String> {
+        let times = self.db_mut()?.record_times(id).map_err(|e| e.to_string())?;
+        record_times_to_json(times)
+    }
+
+    /// Upgrades a file of the previous format version in place (see `Database::upgrade_file`).
+    /// Returns `false` when the file is already current. The file must not be open.
+    pub fn upgrade_file(path: String) -> Result<bool, String> {
+        Database::upgrade_file(std::path::Path::new(&path)).map_err(|e| e.to_string())
+    }
+
     /// Deletes a node (with cascade deletion of associated edges).
     pub fn delete_node(&mut self, rid: RecordId) -> Result<(), String> {
         let rid = crate::storage::page::NodeRid::new(rid.page, rid.slot);
@@ -173,19 +288,19 @@ impl Connection {
 
     /// Returns all node RecordIds and their properties as a JSON string. Optionally filtered by type_name.
     pub fn list_nodes(&mut self, type_name: Option<String>) -> Result<String, String> {
-        let nodes = self
-            .db_mut()?
+        let db = self.db_mut()?;
+        let nodes = db
             .list_nodes(type_name.as_deref())
             .map_err(|e| e.to_string())?;
-        let items: Vec<serde_json::Value> = nodes
-            .into_iter()
-            .map(|(rid, props)| {
-                serde_json::json!({
-                    "rid": { "page": rid.page_id().0, "slot": rid.slot_id().0 },
-                    "props": props,
-                })
-            })
-            .collect();
+        let mut items = Vec::with_capacity(nodes.len());
+        for (rid, props) in nodes {
+            let id = db.node_record_id(rid).map_err(|e| e.to_string())?;
+            items.push(serde_json::json!({
+                "rid": { "page": rid.page_id().0, "slot": rid.slot_id().0 },
+                "id": id,
+                "props": props,
+            }));
+        }
         serde_json::to_string(&items).map_err(|e| e.to_string())
     }
 
@@ -199,18 +314,22 @@ impl Connection {
         let registry = self.db_mut()?.load_schema_registry().ok();
         let mut items = Vec::with_capacity(edges.len());
         for (rid, type_id, props) in edges {
-            let (src_rid, dst_rid) = self
-                .db_mut()?
-                .get_edge_endpoints(rid)
-                .map_err(|e| e.to_string())?;
+            let db = self.db_mut()?;
+            let (src_rid, dst_rid) = db.get_edge_endpoints(rid).map_err(|e| e.to_string())?;
+            let id = db.edge_record_id(rid).map_err(|e| e.to_string())?;
+            let src_id = db.node_record_id(src_rid).map_err(|e| e.to_string())?;
+            let dst_id = db.node_record_id(dst_rid).map_err(|e| e.to_string())?;
             let type_name = registry
                 .as_ref()
                 .and_then(|r| r.edge_type_name(type_id))
                 .map(|s| s.to_string());
             items.push(serde_json::json!({
                 "rid": { "page": rid.page_id().0, "slot": rid.slot_id().0 },
+                "id": id,
                 "src_rid": { "page": src_rid.page_id().0, "slot": src_rid.slot_id().0 },
+                "src_id": src_id,
                 "dst_rid": { "page": dst_rid.page_id().0, "slot": dst_rid.slot_id().0 },
+                "dst_id": dst_id,
                 "type": type_name,
                 "props": props,
             }));

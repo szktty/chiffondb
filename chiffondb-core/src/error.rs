@@ -12,6 +12,10 @@ pub enum GraphError {
     PropertySlotFreed,
     #[error("Unsupported file format version: found {found}, supported {supported}")]
     UnsupportedVersion { found: u32, supported: u32 },
+    #[error("File format version {found} must be upgraded first (Database::upgrade_file)")]
+    NeedsUpgrade { found: u32 },
+    #[error("Record id error: {0}")]
+    RecordId(String),
     #[error("Invalid traversal command: {0}")]
     InvalidCommand(String),
     #[error("Type mismatch: expected {expected}, got {actual}")]

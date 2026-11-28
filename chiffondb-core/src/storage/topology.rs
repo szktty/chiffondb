@@ -125,6 +125,7 @@ impl TopologyStore {
             property_ref: None,
             label_ref: None,
             flags: 0,
+            record_id: 0,
         };
         self.write_node(file, &node)?;
         Ok(rid)
@@ -179,6 +180,7 @@ impl TopologyStore {
             property_ref: None,
             flags: 0,
             label_ref: None,
+            record_id: 0,
         };
         self.write_edge(file, &edge)?;
         Ok(rid)

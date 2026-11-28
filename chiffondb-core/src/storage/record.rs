@@ -59,7 +59,8 @@ pub const NODE_RECORD_SIZE: usize = 64;
 ///  [22..29] property_ref (`Option<RecordId>`, 7 bytes)
 ///  [29..36] label_ref (`Option<RecordId>`, 7 bytes) — reference to the additional label list
 ///  \[36\]   flags (1 byte)
-///  [37..64] reserved (27 bytes)
+///  [37..45] record_id (u64) — stable record id (format v11; zero in older files)
+///  [45..64] reserved (19 bytes)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NodeRecord {
     pub id: RecordId,
@@ -69,6 +70,9 @@ pub struct NodeRecord {
     pub property_ref: Option<RecordId>,
     pub label_ref: Option<RecordId>,
     pub flags: u8,
+    /// Stable record id (`0` = not assigned; see `storage::record_ids`). Unlike `id`, it is
+    /// never reused after the record is deleted.
+    pub record_id: u64,
 }
 
 impl NodeRecord {
@@ -81,6 +85,7 @@ impl NodeRecord {
         buf[22..29].copy_from_slice(&encode_record_id(self.property_ref));
         buf[29..36].copy_from_slice(&encode_record_id(self.label_ref));
         buf[36] = self.flags;
+        buf[37..45].copy_from_slice(&self.record_id.to_le_bytes());
         buf
     }
 
@@ -92,6 +97,7 @@ impl NodeRecord {
         let property_ref = decode_record_id(buf[22..29].try_into().unwrap());
         let label_ref = decode_record_id(buf[29..36].try_into().unwrap());
         let flags = buf[36];
+        let record_id = read_u64(buf, 37);
         Ok(NodeRecord {
             id,
             node_type_id,
@@ -100,8 +106,16 @@ impl NodeRecord {
             property_ref,
             label_ref,
             flags,
+            record_id,
         })
     }
+}
+
+/// Reads a little-endian u64 at `at` from a record buffer.
+fn read_u64(buf: &[u8], at: usize) -> u64 {
+    let mut word = [0u8; 8];
+    word.copy_from_slice(&buf[at..at + 8]);
+    u64::from_le_bytes(word)
 }
 
 pub const EDGE_RECORD_SIZE: usize = 64;
@@ -118,7 +132,8 @@ pub const EDGE_RECORD_SIZE: usize = 64;
 ///  [34..41] property_ref (`Option<RecordId>`, 7 bytes)
 ///  \[41\]   flags (1 byte)
 ///  [42..49] label_ref (`Option<RecordId>`, 7 bytes) — reference to the additional label list
-///  [49..64] reserved (15 bytes)
+///  [49..57] record_id (u64) — stable record id (format v11; zero in older files)
+///  [57..64] reserved (7 bytes)
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EdgeRecord {
     pub id: RecordId,
@@ -130,6 +145,8 @@ pub struct EdgeRecord {
     pub property_ref: Option<RecordId>,
     pub flags: u8,
     pub label_ref: Option<RecordId>,
+    /// Stable record id (`0` = not assigned), as on `NodeRecord`.
+    pub record_id: u64,
 }
 
 impl EdgeRecord {
@@ -144,6 +161,7 @@ impl EdgeRecord {
         buf[34..41].copy_from_slice(&encode_record_id(self.property_ref));
         buf[41] = self.flags;
         buf[42..49].copy_from_slice(&encode_record_id(self.label_ref));
+        buf[49..57].copy_from_slice(&self.record_id.to_le_bytes());
         buf
     }
 
@@ -157,6 +175,7 @@ impl EdgeRecord {
         let property_ref = decode_record_id(buf[34..41].try_into().unwrap());
         let flags = buf[41];
         let label_ref = decode_record_id(buf[42..49].try_into().unwrap());
+        let record_id = read_u64(buf, 49);
         Ok(EdgeRecord {
             id,
             edge_type_id,
@@ -167,6 +186,7 @@ impl EdgeRecord {
             property_ref,
             flags,
             label_ref,
+            record_id,
         })
     }
 }
@@ -189,6 +209,7 @@ mod tests {
             property_ref: Some(rid(5, 7)),
             label_ref: None,
             flags: 0,
+            record_id: 0x0102_0304_0506_0708,
         };
         let buf = node.serialize();
         assert_eq!(buf.len(), NODE_RECORD_SIZE);
@@ -206,6 +227,7 @@ mod tests {
             property_ref: Some(rid(3, 1)),
             label_ref: Some(rid(4, 2)),
             flags: 0,
+            record_id: 1,
         };
         let buf = node.serialize();
         assert_eq!(buf.len(), NODE_RECORD_SIZE);
@@ -225,6 +247,7 @@ mod tests {
             property_ref: None,
             flags: 0,
             label_ref: None,
+            record_id: u64::MAX,
         };
         let buf = edge.serialize();
         assert_eq!(buf.len(), EDGE_RECORD_SIZE);
@@ -244,6 +267,7 @@ mod tests {
             property_ref: None,
             flags: 0,
             label_ref: Some(rid(5, 3)),
+            record_id: 42,
         };
         let buf = edge.serialize();
         assert_eq!(buf.len(), EDGE_RECORD_SIZE);

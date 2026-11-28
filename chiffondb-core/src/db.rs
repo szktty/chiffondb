@@ -15,6 +15,7 @@ use crate::storage::index;
 use crate::storage::label_index::LabelIndex;
 use crate::storage::page::{EdgeRid, NodeRid, RecordId};
 use crate::storage::property_index::{IndexKey, PropertyIndex};
+use crate::storage::record_ids::{RecordIdEntry, RecordIds, RecordKind};
 use crate::storage::topology::TopologyStore;
 use crate::storage::value::{decode_label_list, encode_label_list, encode_value, PropertyStore};
 use crate::traversal::command::PropertyPath;
@@ -68,13 +69,8 @@ struct FieldPurge {
     dropped_indexed: Vec<PropertyPath>,
 }
 
-/// Record family a schema field belongs to.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RecordKind {
-    Node,
-    Edge,
-}
-
+// `RecordKind` (imported from `storage::record_ids`) also names the record family a schema field
+// belongs to.
 impl RecordKind {
     fn label(self) -> &'static str {
         match self {
@@ -128,6 +124,38 @@ pub struct Database {
     tx: Option<DbSnapshot>,
     /// Nesting depth of public write calls (see `op`).
     op_depth: u32,
+    /// Source of the system times (UTC milliseconds).
+    clock: Clock,
+    /// Id the next created record takes instead of a fresh one (see `insert_with_record_id`).
+    reuse_id: Option<u64>,
+}
+
+/// Source of the system times, in UTC milliseconds. Replaceable for tests (`set_clock`).
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+fn system_clock() -> Clock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    })
+}
+
+/// A stable record id resolved to the record it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordRef {
+    Node(NodeRid),
+    Edge(EdgeRid),
+}
+
+/// The system times of a record. `None` = unknown (the record predates format v11).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordTimes {
+    pub created_at: Option<i64>,
+    pub updated_at: Option<i64>,
+    /// True once the record is deleted (its id and times stay known).
+    pub deleted: bool,
 }
 
 impl Database {
@@ -148,6 +176,8 @@ impl Database {
             declared_fields: None,
             tx: None,
             op_depth: 0,
+            clock: system_clock(),
+            reuse_id: None,
         })
     }
 
@@ -160,6 +190,8 @@ impl Database {
             declared_fields: None,
             tx: None,
             op_depth: 0,
+            clock: system_clock(),
+            reuse_id: None,
         })
     }
 
@@ -179,6 +211,8 @@ impl Database {
             declared_fields: None,
             tx: None,
             op_depth: 0,
+            clock: system_clock(),
+            reuse_id: None,
         })
     }
 
@@ -271,6 +305,167 @@ impl Database {
         result
     }
 
+    // ---- Stable record ids and system times ----
+
+    /// Replaces the source of the system times (UTC milliseconds).
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
+    fn now(&self) -> Option<i64> {
+        Some((self.clock)())
+    }
+
+    /// Gives a newly allocated record its stable id: the pending reused id, or a fresh one.
+    fn bind_record_id(&mut self, kind: RecordKind, rid: RecordId) -> Result<u64, GraphError> {
+        let now = self.now();
+        match self.reuse_id.take() {
+            Some(id) => {
+                RecordIds::new(&mut self.file).rebind(id, kind, rid, now, true)?;
+                Ok(id)
+            }
+            None => RecordIds::new(&mut self.file).assign(kind, rid, now),
+        }
+    }
+
+    /// Advances the updated time of a record (no-op for an unassigned id).
+    fn touch_record(&mut self, id: u64) -> Result<(), GraphError> {
+        if id == 0 {
+            return Ok(());
+        }
+        let now = self.now();
+        RecordIds::new(&mut self.file).touch(id, now)
+    }
+
+    fn mark_record_deleted(&mut self, id: u64) -> Result<(), GraphError> {
+        if id == 0 {
+            return Ok(());
+        }
+        RecordIds::new(&mut self.file).mark_deleted(id)
+    }
+
+    /// Stable record id of a live node.
+    pub fn node_record_id(&mut self, rid: NodeRid) -> Result<u64, GraphError> {
+        if !self.node_exists_raw(rid.0) {
+            return Err(GraphError::NodeNotFound(format!("{:?}", rid.0)));
+        }
+        Ok(self.topo.read_node(&mut self.file, rid.0)?.record_id)
+    }
+
+    /// Stable record id of a live edge.
+    pub fn edge_record_id(&mut self, rid: EdgeRid) -> Result<u64, GraphError> {
+        if !self.edge_exists_raw(rid.0) {
+            return Err(GraphError::EdgeNotFound(format!("{:?}", rid.0)));
+        }
+        Ok(self.topo.read_edge(&mut self.file, rid.0)?.record_id)
+    }
+
+    /// The live record a stable id names, or `None` if it is deleted or was never assigned.
+    pub fn resolve_record_id(&mut self, id: u64) -> Result<Option<RecordRef>, GraphError> {
+        let Some(RecordIdEntry {
+            kind,
+            rid: Some(rid),
+            ..
+        }) = RecordIds::new(&mut self.file).get(id)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(match kind {
+            RecordKind::Node => RecordRef::Node(NodeRid(rid)),
+            RecordKind::Edge => RecordRef::Edge(EdgeRid(rid)),
+        }))
+    }
+
+    /// System times of a record (deleted ones included), or `None` if the id was never assigned.
+    pub fn record_times(&mut self, id: u64) -> Result<Option<RecordTimes>, GraphError> {
+        Ok(RecordIds::new(&mut self.file)
+            .get(id)?
+            .map(|entry| RecordTimes {
+                created_at: entry.created_at,
+                updated_at: entry.updated_at,
+                deleted: entry.is_deleted(),
+            }))
+    }
+
+    /// Runs `f`, giving the record it creates the stable id `id` back. The id must have been
+    /// assigned before, name the same kind of record, and be deleted now; `f` must create
+    /// exactly one node or edge (e.g. `insert_node_by_name`). The record keeps its created
+    /// time, and its updated time becomes now. This is how an undo recreates a deleted record
+    /// under the identity it had.
+    pub fn insert_with_record_id<T>(
+        &mut self,
+        id: u64,
+        f: impl FnOnce(&mut Self) -> Result<T, GraphError>,
+    ) -> Result<T, GraphError> {
+        self.op(|db| {
+            // Fail before anything is written when the id cannot be taken back.
+            match RecordIds::new(&mut db.file).get(id)? {
+                Some(entry) if entry.is_deleted() => {}
+                Some(_) => {
+                    return Err(GraphError::RecordId(format!(
+                        "record id {id} is in use by a live record"
+                    )))
+                }
+                None => {
+                    return Err(GraphError::RecordId(format!(
+                        "record id {id} was never assigned"
+                    )))
+                }
+            }
+            db.reuse_id = Some(id);
+            let result = f(db);
+            let unused = db.reuse_id.take();
+            let value = result?;
+            if unused.is_some() {
+                return Err(GraphError::RecordId(format!(
+                    "no record was created to take record id {id}"
+                )));
+            }
+            Ok(value)
+        })
+    }
+
+    /// Upgrades a file of the previous format version (`UPGRADABLE_VERSION`) to the current one
+    /// in place: every live node and edge gets a stable record id, with unknown system times.
+    /// Returns `false` (and changes nothing) when the file is already current. The upgrade is one
+    /// unit of work: a crash part-way leaves the file at its old version. Take a copy first if
+    /// the old version must stay readable by older software.
+    pub fn upgrade_file(path: &Path) -> Result<bool, GraphError> {
+        let file = DatabaseFile::open_for_upgrade(path)?;
+        if file.header.version == crate::storage::file::VERSION {
+            return Ok(false);
+        }
+        let mut db = Self {
+            file,
+            topo: TopologyStore::new(),
+            declared_fields: None,
+            tx: None,
+            op_depth: 0,
+            clock: system_clock(),
+            reuse_id: None,
+        };
+        for rid in db.all_live_node_rids()? {
+            let mut node = db.topo.read_node(&mut db.file, rid)?;
+            if node.record_id == 0 {
+                node.record_id =
+                    RecordIds::new(&mut db.file).assign(RecordKind::Node, rid, None)?;
+                db.topo.write_node(&mut db.file, &node)?;
+            }
+        }
+        for rid in db.all_live_edge_rids()? {
+            let mut edge = db.topo.read_edge(&mut db.file, rid)?;
+            if edge.record_id == 0 {
+                edge.record_id =
+                    RecordIds::new(&mut db.file).assign(RecordKind::Edge, rid, None)?;
+                db.topo.write_edge(&mut db.file, &edge)?;
+            }
+        }
+        db.file.header.version = crate::storage::file::VERSION;
+        db.file.write_header()?;
+        db.file.flush()?;
+        Ok(true)
+    }
+
     // ---- Internal raw helpers (use RecordId directly for intra-module code) ----
 
     fn get_node_properties_raw(
@@ -322,11 +517,11 @@ impl Database {
         };
 
         let rid = self.topo.alloc_node(&mut self.file, type_id)?;
-        if let Some(pref) = prop_ref {
-            let mut node = self.topo.read_node(&mut self.file, rid)?;
-            node.property_ref = Some(pref);
-            self.topo.write_node(&mut self.file, &node)?;
-        }
+        let record_id = self.bind_record_id(RecordKind::Node, rid)?;
+        let mut node = self.topo.read_node(&mut self.file, rid)?;
+        node.property_ref = prop_ref;
+        node.record_id = record_id;
+        self.topo.write_node(&mut self.file, &node)?;
         // Register the node under its primary type in the tier-1 label index. `rid` was just
         // allocated and delete_node unregisters a slot before freeing it, so it cannot be present.
         LabelIndex::new(&mut self.file).add_new(type_id, rid)?;
@@ -431,7 +626,7 @@ impl Database {
         if let Some(old) = old_pref {
             PropertyStore::free(&mut self.file, old)?;
         }
-        Ok(())
+        self.touch_record(node.record_id)
     }
 
     /// Deletes a node and cascade-deletes all associated edges.
@@ -476,6 +671,7 @@ impl Database {
                 if let Some(lref) = edge.label_ref {
                     PropertyStore::free(&mut self.file, lref)?;
                 }
+                self.mark_record_deleted(edge.record_id)?;
             }
             self.topo.delete_edge(&mut self.file, eid)?;
         }
@@ -504,6 +700,7 @@ impl Database {
         if let Some(lref) = node_lref {
             PropertyStore::free(&mut self.file, lref)?;
         }
+        self.mark_record_deleted(node.record_id)?;
         self.topo.free_node(&mut self.file, rid)
     }
 
@@ -544,11 +741,11 @@ impl Database {
         };
 
         let eid = self.topo.alloc_edge(&mut self.file, type_id, from, to)?;
-        if let Some(pref) = prop_ref {
-            let mut edge = self.topo.read_edge(&mut self.file, eid)?;
-            edge.property_ref = Some(pref);
-            self.topo.write_edge(&mut self.file, &edge)?;
-        }
+        let record_id = self.bind_record_id(RecordKind::Edge, eid)?;
+        let mut edge = self.topo.read_edge(&mut self.file, eid)?;
+        edge.property_ref = prop_ref;
+        edge.record_id = record_id;
+        self.topo.write_edge(&mut self.file, &edge)?;
         self.topo.append_out_edge(&mut self.file, from, eid)?;
         self.topo.append_in_edge(&mut self.file, to, eid)?;
         Ok(EdgeRid(eid))
@@ -633,7 +830,7 @@ impl Database {
         if let Some(old) = old_pref {
             PropertyStore::free(&mut self.file, old)?;
         }
-        Ok(())
+        self.touch_record(edge.record_id)
     }
 
     /// Deletes an edge.
@@ -655,6 +852,7 @@ impl Database {
         if let Some(lref) = edge.label_ref {
             PropertyStore::free(&mut self.file, lref)?;
         }
+        self.mark_record_deleted(edge.record_id)?;
         self.topo.delete_edge(&mut self.file, rid)
     }
 
@@ -1748,7 +1946,7 @@ impl Database {
         if let Some(old) = old_lref {
             PropertyStore::free(&mut self.file, old)?;
         }
-        Ok(())
+        self.touch_record(edge.record_id)
     }
 
     /// Inserts an edge by type name. Returns an error if no schema has been applied.
@@ -2127,7 +2325,7 @@ impl Database {
         if let Some(old) = old_lref {
             PropertyStore::free(&mut self.file, old)?;
         }
-        Ok(())
+        self.touch_record(node.record_id)
     }
 }
 
@@ -2512,6 +2710,24 @@ impl Database {
             crate::schema::store::copy_schema(&mut self.file, &mut dst.file)?;
         }
 
+        // Stable record ids survive the copy: every entry (deleted ones included) is carried
+        // over, each record is recreated under its own id, and the entries are rewritten at the
+        // end with the new locations and the original times.
+        let id_entries = RecordIds::new(&mut self.file).entries()?;
+        {
+            let mut dst_ids = RecordIds::new(&mut dst.file);
+            for (id, entry) in &id_entries {
+                let deleted = RecordIdEntry {
+                    rid: None,
+                    ..entry.clone()
+                };
+                dst_ids.put(*id, &deleted)?;
+            }
+        }
+        dst.file.header.next_record_id = self.file.header.next_record_id;
+        dst.file.write_header()?;
+        let mut new_rids: HashMap<u64, RecordId> = HashMap::new();
+
         let mut rid_map: HashMap<RecordId, NodeRid> = HashMap::new();
         let node_rids = self.all_live_node_rids()?;
         for old_rid in node_rids {
@@ -2520,7 +2736,12 @@ impl Database {
                     .get_node_properties(NodeRid(old_rid))
                     .unwrap_or_default();
                 let labels = self.get_additional_labels(NodeRid(old_rid))?;
-                let new_rid = dst.insert_node_with_labels(node.node_type_id, labels, props)?;
+                let new_rid = dst.insert_copied(node.record_id, |db| {
+                    db.insert_node_with_labels(node.node_type_id, labels, props)
+                })?;
+                if node.record_id != 0 {
+                    new_rids.insert(node.record_id, new_rid.0);
+                }
                 rid_map.insert(old_rid, new_rid);
             }
         }
@@ -2535,17 +2756,45 @@ impl Database {
                         .get_edge_properties(EdgeRid(old_eid))
                         .unwrap_or_default();
                     let labels = self.get_edge_additional_labels(EdgeRid(old_eid))?;
-                    dst.insert_edge_with_labels(
-                        edge.edge_type_id,
-                        new_from,
-                        new_to,
-                        labels,
-                        props,
-                    )?;
+                    let new_eid = dst.insert_copied(edge.record_id, |db| {
+                        db.insert_edge_with_labels(
+                            edge.edge_type_id,
+                            new_from,
+                            new_to,
+                            labels,
+                            props,
+                        )
+                    })?;
+                    if edge.record_id != 0 {
+                        new_rids.insert(edge.record_id, new_eid.0);
+                    }
                 }
             }
         }
+
+        let mut dst_ids = RecordIds::new(&mut dst.file);
+        for (id, entry) in id_entries {
+            let copied = RecordIdEntry {
+                rid: new_rids.get(&id).copied(),
+                ..entry
+            };
+            dst_ids.put(id, &copied)?;
+        }
         Ok(())
+    }
+
+    /// Runs `f` (which creates one record) under the copied record's id, or a fresh id when the
+    /// source record had none.
+    fn insert_copied<T>(
+        &mut self,
+        record_id: u64,
+        f: impl FnOnce(&mut Self) -> Result<T, GraphError>,
+    ) -> Result<T, GraphError> {
+        if record_id == 0 {
+            f(self)
+        } else {
+            self.insert_with_record_id(record_id, f)
+        }
     }
 
     fn all_live_node_rids(&mut self) -> Result<Vec<RecordId>, GraphError> {
@@ -2867,8 +3116,30 @@ impl Database {
             }
         }
 
-        // No separate property index exists anymore (lookups scan the topology), so there
-        // is no index/topology consistency check to perform here.
+        // Every live record must carry a stable id whose table entry points back at it.
+        let mut live: Vec<(RecordKind, RecordId, u64)> = Vec::new();
+        for &nid in &node_rids {
+            if let Ok(node) = self.topo.read_node(&mut self.file, nid) {
+                live.push((RecordKind::Node, nid, node.record_id));
+            }
+        }
+        for eid in self.all_live_edge_rids()? {
+            if let Ok(edge) = self.topo.read_edge(&mut self.file, eid) {
+                live.push((RecordKind::Edge, eid, edge.record_id));
+            }
+        }
+        for (kind, rid, id) in live {
+            if id == 0 {
+                warnings.push(format!("{kind:?} {rid:?}: no record id"));
+                continue;
+            }
+            match RecordIds::new(&mut self.file).get(id)? {
+                Some(entry) if entry.kind == kind && entry.rid == Some(rid) => {}
+                other => warnings.push(format!(
+                    "{kind:?} {rid:?}: record id {id} has table entry {other:?}"
+                )),
+            }
+        }
         Ok(warnings)
     }
 }
@@ -5390,14 +5661,19 @@ mod tests {
             db.delete_node(a).unwrap();
             db.delete_node(b).unwrap();
         };
+        // Stable record ids are never reused, so the record-id table grows with every record
+        // ever created (by design); only the other pages must stay put.
+        let non_id_pages = |db: &mut Database| {
+            db.file.page_count().unwrap() as usize - db.file.record_id_page_count()
+        };
         cycle(&mut db);
-        let pages = db.file.page_count().unwrap();
+        let pages = non_id_pages(&mut db);
 
         for _ in 0..200 {
             cycle(&mut db);
         }
 
-        assert_eq!(db.file.page_count().unwrap(), pages);
+        assert_eq!(non_id_pages(&mut db), pages);
         assert_eq!(db.count_nodes(None).unwrap(), 0);
     }
 
@@ -7158,5 +7434,390 @@ mod tests {
         db.rollback_transaction().unwrap();
         assert!(!db.in_transaction());
         db.flush().unwrap();
+    }
+
+    // ---- Stable record ids and system times ----
+
+    /// A clock that returns whatever the test last stored.
+    fn manual_clock(db: &mut Database) -> Arc<std::sync::atomic::AtomicI64> {
+        let now = Arc::new(std::sync::atomic::AtomicI64::new(1_000));
+        let reader = now.clone();
+        db.set_clock(Arc::new(move || {
+            reader.load(std::sync::atomic::Ordering::SeqCst)
+        }));
+        now
+    }
+
+    fn set_now(clock: &std::sync::atomic::AtomicI64, t: i64) {
+        clock.store(t, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn user_db() -> (Database, std::path::PathBuf) {
+        let (mut db, path) = make_db();
+        db.apply_schema(
+            "node User { id: String } node Admin { id: String } edge KNOWS { from: User to: User }",
+        )
+        .unwrap();
+        (db, path)
+    }
+
+    fn add_user(db: &mut Database, id: &str) -> NodeRid {
+        db.insert_node_by_name("User", props(&[("id", json!(id))]))
+            .unwrap()
+    }
+
+    #[test]
+    fn record_ids_are_shared_by_nodes_and_edges_and_never_reused() {
+        let (mut db, _) = user_db();
+        let a = add_user(&mut db, "a");
+        let b = add_user(&mut db, "b");
+        let e = db
+            .insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            .unwrap();
+        let (ia, ib, ie) = (
+            db.node_record_id(a).unwrap(),
+            db.node_record_id(b).unwrap(),
+            db.edge_record_id(e).unwrap(),
+        );
+        assert_eq!((ia, ib, ie), (1, 2, 3));
+        assert_eq!(db.resolve_record_id(ie).unwrap(), Some(RecordRef::Edge(e)));
+
+        db.delete_node(b).unwrap(); // cascades the edge
+        assert_eq!(db.resolve_record_id(ib).unwrap(), None);
+        assert_eq!(db.resolve_record_id(ie).unwrap(), None);
+        assert!(db.record_times(ie).unwrap().unwrap().deleted);
+
+        // The freed slot is reused by the next node; its stable id is not.
+        let c = add_user(&mut db, "c");
+        assert_eq!(c, b);
+        assert_eq!(db.node_record_id(c).unwrap(), 4);
+        assert_eq!(db.resolve_record_id(ia).unwrap(), Some(RecordRef::Node(a)));
+        assert_eq!(db.resolve_record_id(0).unwrap(), None);
+        assert_eq!(db.resolve_record_id(99).unwrap(), None);
+        assert!(db.verify().unwrap().is_empty());
+    }
+
+    #[test]
+    fn system_times_follow_writes() {
+        let (mut db, _) = user_db();
+        let clock = manual_clock(&mut db);
+        let a = add_user(&mut db, "a");
+        let ia = db.node_record_id(a).unwrap();
+        let times = db.record_times(ia).unwrap().unwrap();
+        assert_eq!(
+            (times.created_at, times.updated_at),
+            (Some(1_000), Some(1_000))
+        );
+        assert!(!times.deleted);
+
+        set_now(&clock, 2_000);
+        db.patch_node_properties(a, props(&[("id", json!("a2"))]))
+            .unwrap();
+        let times = db.record_times(ia).unwrap().unwrap();
+        assert_eq!(
+            (times.created_at, times.updated_at),
+            (Some(1_000), Some(2_000))
+        );
+
+        set_now(&clock, 3_000);
+        db.add_node_label_by_name(a, "Admin").unwrap();
+        assert_eq!(
+            db.record_times(ia).unwrap().unwrap().updated_at,
+            Some(3_000)
+        );
+
+        // Adding an edge does not count as changing its end nodes (H3).
+        set_now(&clock, 4_000);
+        let b = add_user(&mut db, "b");
+        let e = db
+            .insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            .unwrap();
+        assert_eq!(
+            db.record_times(ia).unwrap().unwrap().updated_at,
+            Some(3_000)
+        );
+        let ie = db.edge_record_id(e).unwrap();
+
+        set_now(&clock, 5_000);
+        db.update_edge_properties(e, HashMap::new()).unwrap();
+        let times = db.record_times(ie).unwrap().unwrap();
+        assert_eq!(
+            (times.created_at, times.updated_at),
+            (Some(4_000), Some(5_000))
+        );
+    }
+
+    #[test]
+    fn recreating_a_deleted_record_takes_its_id_back() {
+        let (mut db, _) = user_db();
+        let clock = manual_clock(&mut db);
+        let a = add_user(&mut db, "a");
+        let ia = db.node_record_id(a).unwrap();
+        db.delete_node(a).unwrap();
+        let other = add_user(&mut db, "other"); // takes a's slot
+
+        set_now(&clock, 7_000);
+        let back = db
+            .insert_with_record_id(ia, |db| {
+                db.insert_node_by_name("User", props(&[("id", json!("a"))]))
+            })
+            .unwrap();
+        assert_ne!(back, other);
+        assert_eq!(db.node_record_id(back).unwrap(), ia);
+        assert_eq!(
+            db.resolve_record_id(ia).unwrap(),
+            Some(RecordRef::Node(back))
+        );
+        let times = db.record_times(ia).unwrap().unwrap();
+        assert_eq!(
+            (times.created_at, times.updated_at),
+            (Some(1_000), Some(7_000))
+        );
+        // A fresh id still comes after every id assigned so far.
+        let next = add_user(&mut db, "next");
+        assert_eq!(db.node_record_id(next).unwrap(), 3);
+        assert!(db.verify().unwrap().is_empty());
+    }
+
+    #[test]
+    fn taking_an_id_back_is_refused_when_it_does_not_fit() {
+        let (mut db, _) = user_db();
+        let a = add_user(&mut db, "a");
+        let b = add_user(&mut db, "b");
+        let e = db
+            .insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            .unwrap();
+        let (ia, ie) = (db.node_record_id(a).unwrap(), db.edge_record_id(e).unwrap());
+        let count = db.count_nodes(None).unwrap();
+        let insert = |db: &mut Database| db.insert_node_by_name("User", HashMap::new());
+
+        // Live id, never-assigned id.
+        assert!(db.insert_with_record_id(ia, insert).is_err());
+        assert!(db.insert_with_record_id(42, insert).is_err());
+        assert_eq!(db.count_nodes(None).unwrap(), count);
+
+        // An edge's id cannot be given to a node.
+        db.delete_edge(e).unwrap();
+        assert!(db.insert_with_record_id(ie, insert).is_err());
+        // `f` that creates nothing.
+        assert!(db.insert_with_record_id(ie, |_| Ok(())).is_err());
+        // The id is still free for the right kind of record.
+        let e2 = db
+            .insert_with_record_id(ie, |db| {
+                db.insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            })
+            .unwrap();
+        assert_eq!(db.edge_record_id(e2).unwrap(), ie);
+    }
+
+    #[test]
+    fn record_ids_and_times_persist_across_reopen() {
+        let (mut db, path) = user_db();
+        manual_clock(&mut db);
+        let a = add_user(&mut db, "a");
+        let ia = db.node_record_id(a).unwrap();
+        db.flush().unwrap();
+        drop(db);
+
+        let mut db = Database::open(&path).unwrap();
+        assert_eq!(db.node_record_id(a).unwrap(), ia);
+        assert_eq!(
+            db.record_times(ia).unwrap().unwrap().created_at,
+            Some(1_000)
+        );
+        let b = add_user(&mut db, "b");
+        assert_eq!(db.node_record_id(b).unwrap(), ia + 1);
+    }
+
+    #[test]
+    fn rollback_reverts_assigned_ids() {
+        // U1: ids assigned inside a rolled-back transaction are assigned again.
+        let (mut db, _) = user_db();
+        add_user(&mut db, "a");
+        db.begin_transaction().unwrap();
+        let b = add_user(&mut db, "b");
+        assert_eq!(db.node_record_id(b).unwrap(), 2);
+        db.rollback_transaction().unwrap();
+        assert_eq!(db.resolve_record_id(2).unwrap(), None);
+        let c = add_user(&mut db, "c");
+        assert_eq!(db.node_record_id(c).unwrap(), 2);
+    }
+
+    #[test]
+    fn vacuum_keeps_record_ids_times_and_deleted_entries() {
+        let mut db = Database::open_in_memory().unwrap();
+        db.apply_schema("node User { id: String } edge KNOWS { from: User to: User }")
+            .unwrap();
+        let clock = manual_clock(&mut db);
+        let a = add_user(&mut db, "a");
+        let gone = add_user(&mut db, "gone");
+        set_now(&clock, 2_000);
+        let b = add_user(&mut db, "b");
+        let e = db
+            .insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            .unwrap();
+        let (ia, ig, ib, ie) = (
+            db.node_record_id(a).unwrap(),
+            db.node_record_id(gone).unwrap(),
+            db.node_record_id(b).unwrap(),
+            db.edge_record_id(e).unwrap(),
+        );
+        db.delete_node(gone).unwrap();
+        set_now(&clock, 3_000);
+        db.patch_node_properties(b, props(&[("id", json!("b2"))]))
+            .unwrap();
+        let before: Vec<_> = [ia, ig, ib, ie]
+            .iter()
+            .map(|&id| db.record_times(id).unwrap())
+            .collect();
+
+        set_now(&clock, 9_000);
+        db.vacuum().unwrap();
+
+        let after: Vec<_> = [ia, ig, ib, ie]
+            .iter()
+            .map(|&id| db.record_times(id).unwrap())
+            .collect();
+        assert_eq!(before, after);
+        let Some(RecordRef::Node(new_b)) = db.resolve_record_id(ib).unwrap() else {
+            panic!("b lost its id");
+        };
+        assert_eq!(
+            db.get_node_properties(new_b).unwrap().get("id"),
+            Some(&json!("b2"))
+        );
+        assert!(matches!(
+            db.resolve_record_id(ie).unwrap(),
+            Some(RecordRef::Edge(_))
+        ));
+        assert_eq!(db.resolve_record_id(ig).unwrap(), None);
+        // The deleted id is still not reused.
+        let c = add_user(&mut db, "c");
+        assert_eq!(db.node_record_id(c).unwrap(), ie + 1);
+        assert!(db.verify().unwrap().is_empty());
+    }
+
+    #[test]
+    fn vacuum_file_keeps_record_ids() {
+        let (mut db, path) = user_db();
+        let a = add_user(&mut db, "a");
+        let doomed = add_user(&mut db, "doomed");
+        let b = add_user(&mut db, "b");
+        let ib = db.node_record_id(b).unwrap();
+        db.delete_node(doomed).unwrap();
+        db.delete_node(a).unwrap();
+        db.flush().unwrap();
+        drop(db);
+
+        Database::vacuum_file(&path).unwrap();
+        let mut db = Database::open(&path).unwrap();
+        let Some(RecordRef::Node(new_b)) = db.resolve_record_id(ib).unwrap() else {
+            panic!("b lost its id");
+        };
+        assert_eq!(db.node_record_id(new_b).unwrap(), ib);
+        let c = add_user(&mut db, "c");
+        assert_eq!(db.node_record_id(c).unwrap(), ib + 1);
+        assert!(db.verify().unwrap().is_empty());
+    }
+
+    /// Rewrites a current-version file into the v10 layout: record ids zeroed, v11 header
+    /// fields zeroed, version 10. The id-table pages stay behind as unreferenced garbage.
+    fn downgrade_to_v10(path: &std::path::Path) {
+        let mut db = Database::open(path).unwrap();
+        for rid in db.all_live_node_rids().unwrap() {
+            let mut node = db.topo.read_node(&mut db.file, rid).unwrap();
+            node.record_id = 0;
+            db.topo.write_node(&mut db.file, &node).unwrap();
+        }
+        for rid in db.all_live_edge_rids().unwrap() {
+            let mut edge = db.topo.read_edge(&mut db.file, rid).unwrap();
+            edge.record_id = 0;
+            db.topo.write_edge(&mut db.file, &edge).unwrap();
+        }
+        let mut page = db.file.header.serialize();
+        page[8..12].copy_from_slice(&crate::storage::file::UPGRADABLE_VERSION.to_le_bytes());
+        page[24..32].fill(0);
+        page[80..88].fill(0);
+        db.file.write_page(0, &page).unwrap();
+        db.file.flush().unwrap();
+    }
+
+    /// A `Database` over a file opened for upgrade, as `upgrade_file` builds it.
+    fn upgrade_db(path: &std::path::Path) -> Database {
+        Database {
+            file: DatabaseFile::open_for_upgrade(path).unwrap(),
+            topo: TopologyStore::new(),
+            declared_fields: None,
+            tx: None,
+            op_depth: 0,
+            clock: system_clock(),
+            reuse_id: None,
+        }
+    }
+
+    #[test]
+    fn upgrade_file_assigns_ids_to_a_v10_file() {
+        let (mut db, path) = user_db();
+        let a = add_user(&mut db, "a");
+        let b = add_user(&mut db, "b");
+        let e = db
+            .insert_edge_by_name("KNOWS", a, b, HashMap::new())
+            .unwrap();
+        db.flush().unwrap();
+        drop(db);
+        downgrade_to_v10(&path);
+
+        assert!(matches!(
+            Database::open(&path),
+            Err(GraphError::NeedsUpgrade { found: 10 })
+        ));
+        assert!(Database::upgrade_file(&path).unwrap());
+        assert!(!Database::upgrade_file(&path).unwrap());
+
+        let mut db = Database::open(&path).unwrap();
+        assert!(db.verify().unwrap().is_empty());
+        let mut ids = [
+            db.node_record_id(a).unwrap(),
+            db.node_record_id(b).unwrap(),
+            db.edge_record_id(e).unwrap(),
+        ];
+        // Times of records that predate v11 are unknown, not "the upgrade time".
+        let times = db.record_times(ids[0]).unwrap().unwrap();
+        assert_eq!((times.created_at, times.updated_at), (None, None));
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 3]);
+        let c = add_user(&mut db, "c");
+        assert_eq!(db.node_record_id(c).unwrap(), 4);
+        assert_eq!(db.count_nodes(Some("User")).unwrap(), 3);
+    }
+
+    #[test]
+    fn interrupted_upgrade_leaves_the_v10_file() {
+        let (mut db, path) = user_db();
+        add_user(&mut db, "a");
+        db.flush().unwrap();
+        drop(db);
+        downgrade_to_v10(&path);
+
+        // Do the upgrade's writes but "crash" before its final flush.
+        {
+            let mut db = upgrade_db(&path);
+            for rid in db.all_live_node_rids().unwrap() {
+                let mut node = db.topo.read_node(&mut db.file, rid).unwrap();
+                node.record_id = RecordIds::new(&mut db.file)
+                    .assign(RecordKind::Node, rid, None)
+                    .unwrap();
+                db.topo.write_node(&mut db.file, &node).unwrap();
+            }
+            db.file.header.version = crate::storage::file::VERSION;
+            db.file.write_header().unwrap();
+        }
+        assert!(matches!(
+            Database::open(&path),
+            Err(GraphError::NeedsUpgrade { found: 10 })
+        ));
+        assert!(Database::upgrade_file(&path).unwrap());
+        let mut db = Database::open(&path).unwrap();
+        assert!(db.verify().unwrap().is_empty());
     }
 }
