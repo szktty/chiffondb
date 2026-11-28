@@ -389,6 +389,13 @@ impl StorageBackend {
             StorageBackend::Memory { .. } => true,
         }
     }
+
+    fn commit_wal(&mut self) -> Result<(), GraphError> {
+        match self {
+            StorageBackend::File { wal, .. } => wal.commit(),
+            StorageBackend::Memory { .. } => Ok(()),
+        }
+    }
 }
 
 // ---- DatabaseFile ----
@@ -566,6 +573,21 @@ impl DatabaseFile {
     /// Checkpoints the WAL and syncs to disk (file backend only).
     pub fn flush(&mut self) -> Result<(), GraphError> {
         self.backend.flush(self.logical_page_count)
+    }
+
+    /// Marks every write so far as one committed unit: crash recovery replays the WAL only up
+    /// to the last such mark. Cheap (no sync, no checkpoint); a no-op for the memory backend.
+    pub fn commit_wal(&mut self) -> Result<(), GraphError> {
+        self.backend.commit_wal()
+    }
+
+    /// Number of commit entries in the WAL (0 for the memory backend).
+    #[cfg(test)]
+    pub(crate) fn wal_commit_count_for_test(&mut self) -> usize {
+        match &mut self.backend {
+            StorageBackend::File { wal, .. } => wal.commit_count().unwrap_or(usize::MAX),
+            StorageBackend::Memory { .. } => 0,
+        }
     }
 
     /// Writes the header back to page 0.
@@ -1364,7 +1386,8 @@ mod tests {
             let mut data = [0u8; PAGE_SIZE];
             data[0] = 0x77;
             pid = db.append_page(&data).unwrap();
-            // Do not flush
+            // Committed to the WAL but not flushed (checkpointed).
+            db.commit_wal().unwrap();
         }
 
         let wp = wal_path(&path);

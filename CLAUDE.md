@@ -26,7 +26,8 @@ free-slot hints in the header. Deleting/updating a node or edge now reclaims its
 tombstoned (page-granular reclaim — a page returns to the list once fully empty). On-disk `VERSION`
 is 10. See `ARCHITECTURE.md` for the format, the label/property/unique indexes, and the remaining
 known limitations (property space reclaim is page-granular, not intra-page compaction; schema-chain
-space is still not reclaimed; crash atomicity is not guaranteed per API call).
+space is still not reclaimed). The WAL has commit boundaries: each public write call (or explicit
+transaction) is crash-atomic.
 
 ## Development rules
 

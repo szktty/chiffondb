@@ -21,6 +21,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The WAL has commit boundaries (WAL format 2). Crash recovery replays only committed work: each
+  public write call outside a transaction, one `execute_cypher` query, or a whole explicit
+  transaction is applied completely or not at all. Previously a crash could leave a partially
+  applied call or transaction behind. Writes made through `DatabaseFile` directly must now be
+  committed (`commit_wal`) or flushed, or they are discarded on the next open. A WAL left by an
+  older version is still replayed in full.
+- `Database` has `begin_transaction` / `commit_transaction` / `rollback_transaction`;
+  `Connection`'s transactions use them. `flush` and `vacuum` fail while a transaction is open.
 - Removing a field from the schema now drops its stored values from that type's records.
   Previously they stayed in the records and were still returned by reads.
 
